@@ -28,6 +28,9 @@ type Borrow struct {
 	MinPayment     string  `yaml:"min_payment"`
 	MaxStake       string  `yaml:"max_stake"`
 	MaxFactorRatio float32 `yaml:"max_factor_ratio"`
+	// MaxSeatFee is the most seat fee, in GRAM, this borrower agrees to pay per loan. Above it, nothing is
+	// sent. Empty or "0" means no seat fee is accepted, so the operator opts in before paying one.
+	MaxSeatFee string `yaml:"max_seat_fee"`
 
 	// Answering outbids under the treasury's soft close. All off by default.
 	Respond       bool

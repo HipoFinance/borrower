@@ -135,6 +135,18 @@ Set `max_min_payment` no higher than the price you would pay in any round. A riv
 it with a request the pool will never lend (a loan larger than the pool is refused when the treasury
 decides), and that costs the rival one request fee.
 
+#### The seat fee
+
+**Update to v2.5.0 before the treasury's seat fee is raised above 0.** The treasury's seat fee
+release lets the governor charge every loan a flat seat fee (0 at first). Once it is above 0, the
+treasury refuses a request that does not state it after `max_stake` (exit code 112) or whose
+collateral does not cover it. Earlier versions do neither, so from then on their requests are
+bounced: the collateral comes back, but the round is lost. While the fee is 0 they keep working.
+v2.5.0 works with the treasury before and after the release, at a fee of 0 and above, so you can
+update now. Then set `borrow.max_seat_fee` in `borrower.yaml` to the most seat fee you agree to pay
+per loan: while the treasury's fee is above it (and it is 0 unless you set it), v2.5.0 sends nothing
+and says why in the log, so a fee is never paid without your consent.
+
 #### Pricing a bid
 
 When a round ends, the pool receives the larger of your `min_payment` and its **contractual share**
@@ -161,6 +173,11 @@ burner).
   cap, and then even a `min_payment` at the pool's contractual share binds. Set `max_stake` to stop
   that (below); without it, if the pool is larger than the cap, keep `min_payment` below
   `cap / pool` of the break-even figure below.
+- **The seat fee.** From the seat fee release the treasury also charges each staked loan a flat
+  amount (`seat_fee`, index 31 of `get_treasury_state`, in nanoGRAM; 0 until the governor sets it),
+  taken from what you would get back. It is the same for every loan, whatever its size, so it adds
+  to the cost of a round without changing your rank. Price it in: a bid is worth it only if the reward
+  you keep, less the fee, beats what you would earn without the loan.
 
 A worked example with the figures of September 2026: a stake earned about **660 GRAM per 1,000,000
 staked** per round, and `reward_share` was 1799, so the pool's contractual share was 97.25% of the
@@ -181,7 +198,7 @@ accepted loans with room. A non-zero cap below the treasury's `stake_cap_floor` 
 (see *The auction floors*). Set it to the cap you expect the elector to apply to you, about
 `max_factor` times the smallest stake it will elect, and you are never lent stake that earns nothing
 while `min_payment` is charged on it. With a cap you can price `min_payment` on the loan you
-request again. 0 means no cap.
+request again. 0 means no cap. The seat fee is part of the collateral, so it counts toward the cap.
 
 The treasury refuses a `max_stake` below `loan` + collateral, where the collateral includes whatever
 part of the request fee it does not charge, so the borrower checks the cap against `loan` +
@@ -196,12 +213,13 @@ on the treasury's code hash across the upgrade; from v2.2.0 the field is always 
 #### Collateral, and a loan that is not elected
 
 With the request you send collateral of at least `min_payment` + the maximum punishment for your
-stake (currently 101 GRAM) + 1 GRAM for the burn floor, plus the request fee. The borrower computes
-and sends this for you, and refuses to send when the wallet cannot cover it. Collateral comes back
+stake (currently 101 GRAM) + 1 GRAM for the burn floor, plus the seat fee (0 on a treasury before the seat fee release), plus the request fee. The borrower
+reads the seat fee on every pass, states it in the request, computes and sends this for you, and refuses to send when the wallet cannot cover it. Collateral comes back
 with the loan result, less whatever the round took from it.
 
 If your stake is accepted but not elected, it earns nothing and the pool takes your `min_payment`
-(scaled, if the loan accrued) out of your collateral, up to the whole collateral.
+(scaled, if the loan accrued) out of your collateral, up to the whole collateral. The seat fee is
+charged on every staked loan, an unelected one included, after the pool's take and the burn floor.
 
 ## Setup
 

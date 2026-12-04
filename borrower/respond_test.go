@@ -240,8 +240,8 @@ func TestScanStopsAtTheStartOfBidding(t *testing.T) {
 func TestCollateralIsSizedForTheMinPaymentSent(t *testing.T) {
 	loan := gram(t, "1100000")
 	punish := func(*big.Int) *big.Int { return gram(t, "101") }
-	low, _ := SizeRequest(loan, gram(t, "650"), big.NewInt(0), 0, punish)
-	high, _ := SizeRequest(loan, gram(t, "700"), big.NewInt(0), 0, punish)
+	low, _ := SizeRequest(loan, gram(t, "650"), big.NewInt(0), big.NewInt(0), 0, punish)
+	high, _ := SizeRequest(loan, gram(t, "700"), big.NewInt(0), big.NewInt(0), 0, punish)
 	if high.Cmp(low) <= 0 {
 		t.Error("a higher min_payment needs more collateral")
 	}

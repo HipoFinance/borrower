@@ -40,7 +40,7 @@ func Process() (wait time.Duration) {
 
 	validatorsElectedFor, _, _, currentVsetHash, nextRoundSince, _ := loadBlockchainConfig(api, ctx, mainchainInfo)
 
-	participations, _, _, _, _ := loadTreasuryState(api, ctx, mainchainInfo, treasuryAddress)
+	participations, _, _, _, _, _ := loadTreasuryState(api, ctx, mainchainInfo, treasuryAddress)
 
 	participateSince := getParticipateSince(api, ctx, mainchainInfo, treasuryAddress)
 
@@ -229,7 +229,7 @@ func RequestLoan() (wait time.Duration) {
 	validatorsElectedFor, minStake, maxStakeFactor, _, nextRoundSince, stakeHeldFor :=
 		loadBlockchainConfig(api, ctx, mainchainInfo)
 
-	participations, stopped, borrowerFee, protocolShare, floors := loadTreasuryState(api, ctx, mainchainInfo,
+	participations, stopped, borrowerFee, protocolShare, floors, seatFee := loadTreasuryState(api, ctx, mainchainInfo,
 		treasuryAddress)
 	if protocolShare == nil {
 		panic("Error, the treasury has no protocol-set reward share (index 26 of get_treasury_state); " +
@@ -309,7 +309,13 @@ func RequestLoan() (wait time.Duration) {
 			formattedNextRoundSince))
 	}
 
-	collateral, _ := SizeRequest(loan, minPayment, stake, borrowerFee, func(s *big.Int) *big.Int {
+	// The operator's consent to the seat fee: above borrow.max_seat_fee (0 unless set) nothing is sent, so
+	// a fee raised by the treasury's governor is never paid without the operator having agreed to it.
+	if why := SeatFeeRefusal(seatFee, maxSeatFeeOf(config.Borrow)); why != "" {
+		return notSending(0, "⛔", why)
+	}
+
+	collateral, _ := SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
 		return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
 	})
 	if !CoversMinStake(collateral, loan, minStake) {
@@ -362,7 +368,7 @@ func RequestLoan() (wait time.Duration) {
 			if target.Cmp(minPayment) != 0 {
 				// What is sent differs from the configured bid, so the collateral is sized for what is sent.
 				minPayment = target
-				collateral, _ = SizeRequest(loan, minPayment, stake, borrowerFee, func(s *big.Int) *big.Int {
+				collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
 					return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
 				})
 			}
@@ -391,10 +397,11 @@ func RequestLoan() (wait time.Duration) {
 		if sent.exhausted() {
 			return notSending(wait, "❌", fmt.Sprintf("The treasury has not taken any of the %v requests sent "+
 				"for round %v; not sending again this round. Check the wallet's and the treasury's "+
-				"transactions", sent.attempts, formattedNextRoundSince))
+				"transactions%v", sent.attempts, formattedNextRoundSince, seatFeeNote(seatFee)))
 		}
 		log.Printf("   ❌ The request sent for round %v is not standing: the treasury refused it or it never "+
-			"left the wallet. Sending again (%v of %v)", formattedNextRoundSince, sent.attempts+1, maxSends)
+			"left the wallet%v. Sending again (%v of %v)", formattedNextRoundSince, seatFeeNote(seatFee),
+			sent.attempts+1, maxSends)
 	} else if standing != nil {
 		log.Printf("   ✏️  Updating last request to min_payment: %v, reward_share: %v, loan: %v, max_stake: %v",
 			minPayment, rewardShare, loan, maxStake)
@@ -455,6 +462,10 @@ func RequestLoan() (wait time.Duration) {
 			tlb.FromNanoTON(value).String(), formattedNextRoundSince)
 		log.Printf("   🧪 Bid: %v", BidRate(minPayment, loan))
 		log.Printf("   🧪 %v", describeCap(maxStake))
+		if seatFee.Sign() > 0 {
+			log.Printf("   🧪 Seat fee: %v GRAM, stated in the request and counted in the collateral",
+				tlb.FromNanoTON(seatFee).String())
+		}
 		log.Printf("   🧪 Stopping before the validator engine is configured or the wallet sends anything")
 		return
 	}
@@ -471,6 +482,10 @@ func RequestLoan() (wait time.Duration) {
 	// in the README.
 	log.Printf("   🏷  Bid: %v", BidRate(minPayment, loan))
 	log.Printf("   🧢 %v", describeCap(maxStake))
+	if seatFee.Sign() > 0 {
+		log.Printf("   💺 Seat fee: %v GRAM, stated in the request and counted in the collateral",
+			tlb.FromNanoTON(seatFee).String())
+	}
 
 	confirmation := buildStakeConfirmation(nextRoundSince, maxFactor, loanAddress, adnlAddressBigInt)
 
@@ -478,7 +493,7 @@ func RequestLoan() (wait time.Duration) {
 
 	newStakeMsg := buildNewStakeMsg(publicKey, nextRoundSince, maxFactor, adnlAddressBigInt, signature)
 
-	payload := RequestBody(uint64(time.Now().Unix()), nextRoundSince, loan, minPayment, maxStake, newStakeMsg)
+	payload := RequestBody(uint64(time.Now().Unix()), nextRoundSince, loan, minPayment, maxStake, seatFee, newStakeMsg)
 
 	message := BuildRequestMessage(treasuryAddress, value, payload)
 
@@ -734,7 +749,7 @@ func loadBlockchainConfig(api ton.APIClientWrapped, ctx context.Context, maincha
 }
 
 func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
-	treasuryAddress *address.Address) (*cell.Dictionary, bool, uint16, *uint16, *AuctionFloors) {
+	treasuryAddress *address.Address) (*cell.Dictionary, bool, uint16, *uint16, *AuctionFloors, *big.Int) {
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -754,7 +769,7 @@ func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainI
 	}
 
 	// get_treasury_state is append-only since the 2026-09-07 release (it no longer mirrors storage
-	// order). The 31 values are:
+	// order). The 33 values are (a treasury before the seat fee release has 31, without indices 31 and 32):
 	//
 	//    0 total_coins             8 rounds_imbalance    16 halter             24 mid_rate
 	//    1 total_tokens            9 stopped?            17 governor           25 mid_round
@@ -764,8 +779,9 @@ func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainI
 	//    5 deficit                13 current_rate        21 collection_codes   29 min_request_stake
 	//    6 parent                 14 window_duration     22 bill_codes         30 stake_cap_floor
 	//    7 participations         15 last_settled_round  23 old_parents
+	//   31 seat_fee            32 seat_fee_recipient
 	//
-	// This reads 7, 9, 20, 26 and 28-30. The tuple has been append-only since the 2026-09-07 release, so
+	// This reads 7, 9, 20, 26 and 28-31. The tuple has been append-only since the 2026-09-07 release, so
 	// these indices hold; a shift would show up as tonutils-go's "incorrect result type" on the first
 	// read below, because the value landing at index 7 stops being a cell. Check the tuple against
 	// contract/contracts/treasury.fc's get_treasury_state before assuming the node is at fault.
@@ -796,7 +812,9 @@ func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainI
 
 	// Indices 28-30: the auction floors, since the auction-floors release. Nil on a treasury without
 	// them, which enforces none of them.
-	return participations, stopped, borrowerFee, rewardShare, loadAuctionFloors(treasuryState)
+	// Index 31: the seat fee, since the seat fee release. 0 on a treasury without it, which charges none.
+	return participations, stopped, borrowerFee, rewardShare, loadAuctionFloors(treasuryState),
+		loadSeatFee(treasuryState)
 }
 
 const rewardShareIndex = 26

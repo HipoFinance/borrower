@@ -22,7 +22,7 @@ func TestRequestValueCoversWhatTheTreasuryChecks(t *testing.T) {
 		{"punishment under the 1 GRAM floor", "0.5", 32767},
 	} {
 		punishment := gram(t, c.punishment)
-		value := RequestValue(punishment, fee, minPayment, big.NewInt(0), c.borrowerFee)
+		value := RequestValue(punishment, fee, minPayment, big.NewInt(0), big.NewInt(0), c.borrowerFee)
 
 		collateral := new(big.Int).Sub(value, fee)
 		required := new(big.Int).Add(minPayment, punishment)
@@ -38,8 +38,8 @@ func TestRequestValueCoversWhatTheTreasuryChecks(t *testing.T) {
 func TestRequestValueAddsOwnStakeAndLeavesItsInputsAlone(t *testing.T) {
 	punishment := gram(t, "101")
 	before := new(big.Int).Set(punishment)
-	withStake := RequestValue(punishment, gram(t, "1"), gram(t, "500"), gram(t, "1000"), 0)
-	without := RequestValue(punishment, gram(t, "1"), gram(t, "500"), big.NewInt(0), 0)
+	withStake := RequestValue(punishment, gram(t, "1"), gram(t, "500"), gram(t, "1000"), big.NewInt(0), 0)
+	without := RequestValue(punishment, gram(t, "1"), gram(t, "500"), big.NewInt(0), big.NewInt(0), 0)
 
 	if diff := new(big.Int).Sub(withStake, without); diff.Cmp(gram(t, "1000")) != 0 {
 		t.Errorf("own stake should add exactly itself, added %v", diff)
@@ -55,19 +55,22 @@ func TestRequestBodyMatchesWhatTheTreasuryParses(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		maxStake *big.Int
+		seatFee  *big.Int
 	}{
-		{"no cap", big.NewInt(0)},
-		{"capped", gram(t, "3000000")},
+		{"no cap", big.NewInt(0), nil},
+		{"capped", gram(t, "3000000"), nil},
+		{"fee 0", gram(t, "3000000"), big.NewInt(0)},
+		{"fee 20", gram(t, "3000000"), gram(t, "20")},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkRequestBody(t, tc.maxStake) })
+		t.Run(tc.name, func(t *testing.T) { checkRequestBody(t, tc.maxStake, tc.seatFee) })
 	}
 }
 
-func checkRequestBody(t *testing.T, maxStake *big.Int) {
+func checkRequestBody(t *testing.T, maxStake, seatFee *big.Int) {
 	newStakeMsg := cell.BeginCell().MustStoreUInt(7, 8).EndCell()
 	loan, minPayment := gram(t, "1000000"), gram(t, "651")
 
-	body := RequestBody(42, 1790000000, loan, minPayment, maxStake, newStakeMsg)
+	body := RequestBody(42, 1790000000, loan, minPayment, maxStake, seatFee, newStakeMsg)
 	s := body.MustBeginParse()
 	if op := s.MustLoadUInt(32); op != OpRequestLoan {
 		t.Fatalf("op = %x", op)
@@ -86,6 +89,11 @@ func checkRequestBody(t *testing.T, maxStake *big.Int) {
 	}
 	if c := s.MustLoadBigCoins(); c.Cmp(maxStake) != 0 {
 		t.Errorf("max_stake = %v", c)
+	}
+	if seatFee != nil && seatFee.Sign() > 0 {
+		if f := s.MustLoadBigCoins(); f.Cmp(seatFee) != 0 {
+			t.Errorf("seat_fee = %v", f)
+		}
 	}
 	if s.BitsLeft() != 0 {
 		t.Errorf("%v bits left before the ref; the treasury's end_parse would refuse this", s.BitsLeft())
@@ -151,7 +159,7 @@ func TestCapFitsWhatTheTreasuryAccepts(t *testing.T) {
 func TestSizeRequestReadsThePunishmentOnWhatTheTreasuryChecks(t *testing.T) {
 	loan, minPayment := gram(t, "1000000"), gram(t, "651")
 	flat := func(*big.Int) *big.Int { return gram(t, "101") }
-	collateral, p := SizeRequest(loan, minPayment, big.NewInt(0), 32767, flat)
+	collateral, p := SizeRequest(loan, minPayment, big.NewInt(0), big.NewInt(0), 32767, flat)
 	if p.Cmp(gram(t, "101")) != 0 || collateral.Cmp(gram(t, "753")) != 0 {
 		t.Errorf("flat fine: punishment %v, collateral %v; want 101 and 753", p, collateral)
 	}
@@ -160,7 +168,7 @@ func TestSizeRequestReadsThePunishmentOnWhatTheTreasuryChecks(t *testing.T) {
 	growing := func(s *big.Int) *big.Int {
 		return new(big.Int).Add(gram(t, "101"), new(big.Int).Div(s, big.NewInt(1000)))
 	}
-	collateral, p = SizeRequest(loan, minPayment, big.NewInt(0), 32767, growing)
+	collateral, p = SizeRequest(loan, minPayment, big.NewInt(0), big.NewInt(0), 32767, growing)
 	checked := growing(new(big.Int).Add(loan, collateral))
 	required := new(big.Int).Add(minPayment, checked)
 	required.Add(required, minBurn)

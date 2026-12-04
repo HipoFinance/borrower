@@ -22,7 +22,9 @@ type Request struct {
 	// governance change cannot reprice a loan that is already committed.
 	BorrowerFee uint16
 	// The borrower's cap on loan + accrue + collateral, 0 for none.
-	MaxStake    *big.Int
+	MaxStake *big.Int
+	// The seat fee stated in the request, 0 when the request was stored before the seat fee release.
+	SeatFee     *big.Int
 	NewStakeMsg *cell.Cell
 }
 
@@ -37,6 +39,11 @@ func LoadRequest(c *cell.Cell) Request {
 		BorrowerFee:  uint16(s.MustLoadUInt(16)),
 		MaxStake:     s.MustLoadBigCoins(),
 	}
+	r.SeatFee = new(big.Int)
+	// Present only in requests stored since the seat fee release, and then it is the last field.
+	if s.BitsLeft() > 0 {
+		r.SeatFee = s.MustLoadBigCoins()
+	}
 	r.NewStakeMsg = s.MustLoadRef().MustToCell()
 	return r
 }
@@ -46,9 +53,9 @@ const OpRequestLoan = 0x36335da9
 
 // RequestValue is what a request_loan message must carry. The treasury keeps
 // value - request fee as collateral and refuses the request unless that covers
-// min_payment + max_punishment, plus fee::min_burn while a borrower fee is in force; any own stake
-// rides on top. The punishment is floored at 1 GRAM, as this borrower always has.
-func RequestValue(maxPunishment, requestLoanFee, minPayment, stake *big.Int, borrowerFee uint16) *big.Int {
+// min_payment + max_punishment + seat_fee, plus fee::min_burn while a borrower fee is in force; any own
+// stake rides on top. The punishment is floored at 1 GRAM, as this borrower always has.
+func RequestValue(maxPunishment, requestLoanFee, minPayment, stake, seatFee *big.Int, borrowerFee uint16) *big.Int {
 	value := big.NewInt(1000000000)
 	if maxPunishment.Cmp(value) == 1 {
 		value.Set(maxPunishment)
@@ -56,6 +63,7 @@ func RequestValue(maxPunishment, requestLoanFee, minPayment, stake *big.Int, bor
 	value.Add(value, requestLoanFee)
 	value.Add(value, minPayment)
 	value.Add(value, stake)
+	value.Add(value, seatFee)
 	if borrowerFee != 0 {
 		// Collateral, not a fee: whatever the burn does not take comes back with loan_result.
 		value.Add(value, minBurn)
@@ -67,17 +75,22 @@ func RequestValue(maxPunishment, requestLoanFee, minPayment, stake *big.Int, bor
 // every loan, and its end_parse refuses a body that still has 16 bits of share before the ref.
 //
 // maxStake is required after min_payment since the treasury's stake-cap release, 0 for no cap.
-func RequestBody(queryID uint64, roundSince uint32, loan, minPayment, maxStake *big.Int,
+//
+// seatFee follows max_stake and is written only when above 0 (nil counts as 0), so a request to a
+// treasury before the seat fee release, or at fee 0, is the same as it always was.
+func RequestBody(queryID uint64, roundSince uint32, loan, minPayment, maxStake, seatFee *big.Int,
 	newStakeMsg *cell.Cell) *cell.Cell {
-	return cell.BeginCell().
+	b := cell.BeginCell().
 		MustStoreUInt(OpRequestLoan, 32).
 		MustStoreUInt(queryID, 64).
 		MustStoreUInt(uint64(roundSince), 32).
 		MustStoreBigCoins(loan).
 		MustStoreBigCoins(minPayment).
-		MustStoreBigCoins(maxStake).
-		MustStoreRef(newStakeMsg).
-		EndCell()
+		MustStoreBigCoins(maxStake)
+	if seatFee != nil && seatFee.Sign() > 0 {
+		b.MustStoreBigCoins(seatFee)
+	}
+	return b.MustStoreRef(newStakeMsg).EndCell()
 }
 
 // CapFits reports whether a max_stake is one the treasury accepts for this request: 0 for no cap, or
@@ -103,8 +116,8 @@ var newStakeConfirmation = big.NewInt(1000000000) // 1 GRAM
 
 // CollateralFor is what the request must leave the treasury holding as stake_amount: RequestValue
 // without the fee.
-func CollateralFor(maxPunishment, minPayment, stake *big.Int, borrowerFee uint16) *big.Int {
-	return RequestValue(maxPunishment, big.NewInt(0), minPayment, stake, borrowerFee)
+func CollateralFor(maxPunishment, minPayment, stake, seatFee *big.Int, borrowerFee uint16) *big.Int {
+	return RequestValue(maxPunishment, big.NewInt(0), minPayment, stake, seatFee, borrowerFee)
 }
 
 // PunishmentFunc reads the maximum punishment for a stake: get_max_punishment on the treasury.
@@ -114,13 +127,13 @@ type PunishmentFunc func(stake *big.Int) *big.Int
 // loan + collateral, not on the loan alone, and the collateral itself includes the punishment, so a
 // punishment that grows with the stake is read a second time on the stake it would actually check.
 // Punishment is a flat fine today, which makes the second read a no-op.
-func SizeRequest(loan, minPayment, stake *big.Int, borrowerFee uint16, punishment PunishmentFunc) (
+func SizeRequest(loan, minPayment, stake, seatFee *big.Int, borrowerFee uint16, punishment PunishmentFunc) (
 	collateral, maxPunishment *big.Int) {
 	maxPunishment = punishment(loan)
-	collateral = CollateralFor(maxPunishment, minPayment, stake, borrowerFee)
+	collateral = CollateralFor(maxPunishment, minPayment, stake, seatFee, borrowerFee)
 	if p := punishment(new(big.Int).Add(loan, collateral)); p.Cmp(maxPunishment) > 0 {
 		maxPunishment = p
-		collateral = CollateralFor(maxPunishment, minPayment, stake, borrowerFee)
+		collateral = CollateralFor(maxPunishment, minPayment, stake, seatFee, borrowerFee)
 	}
 	return collateral, maxPunishment
 }

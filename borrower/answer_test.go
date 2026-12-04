@@ -148,7 +148,7 @@ func TestCountAnswersCountsOnlyRises(t *testing.T) {
 }
 
 func TestRequestLoanMinPaymentReadsOnlyThisRound(t *testing.T) {
-	body := RequestBody(7, 1000, gram(t, "700000"), gram(t, "650"), big.NewInt(0), newEmptyCell())
+	body := RequestBody(7, 1000, gram(t, "700000"), gram(t, "650"), big.NewInt(0), nil, newEmptyCell())
 	if p, ok := requestLoanMinPayment(body, 1000); !ok || p.Cmp(gram(t, "650")) != 0 {
 		t.Errorf("got %v %v", p, ok)
 	}
