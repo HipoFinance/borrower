@@ -85,6 +85,12 @@ func CheckEfficiencyFloor(minPayment, loan *big.Int, floors *AuctionFloors) stri
 // CheckRequestStakeFloor is why the treasury would refuse this request's size, or "" when it would
 // not. staked is the collateral the treasury will hold after the send, the request fee excluded.
 func CheckRequestStakeFloor(loan, staked *big.Int, floors *AuctionFloors) string {
+	return CheckRequestStakeFloorFor(false, loan, staked, floors)
+}
+
+// CheckRequestStakeFloorFor is CheckRequestStakeFloor for a mode. In seat mode more own stake buys
+// top-up and so pays more seat fee, so the message names only borrow.loan.
+func CheckRequestStakeFloorFor(seat bool, loan, staked *big.Int, floors *AuctionFloors) string {
 	if floors == nil || floors.MinRequestStake.Sign() == 0 {
 		return ""
 	}
@@ -92,9 +98,13 @@ func CheckRequestStakeFloor(loan, staked *big.Int, floors *AuctionFloors) string
 	if total.Cmp(floors.MinRequestStake) >= 0 {
 		return ""
 	}
+	raise := "borrow.loan (or borrow.stake)"
+	if seat {
+		raise = "borrow.loan"
+	}
 	return fmt.Sprintf("a loan of %v GRAM with %v GRAM of collateral is %v GRAM, below the treasury's "+
-		"min_request_stake of %v GRAM; the treasury would refuse it. Raise borrow.loan (or borrow.stake) by "+
+		"min_request_stake of %v GRAM; the treasury would refuse it. Raise %v by "+
 		"%v GRAM", tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(staked).String(),
-		tlb.FromNanoTON(total).String(), tlb.FromNanoTON(floors.MinRequestStake).String(),
+		tlb.FromNanoTON(total).String(), tlb.FromNanoTON(floors.MinRequestStake).String(), raise,
 		tlb.FromNanoTON(new(big.Int).Sub(floors.MinRequestStake, total)).String())
 }

@@ -33,10 +33,12 @@ const (
 
 // roundState is what is remembered about one round, in memory only.
 type roundState struct {
-	round   uint32
+	round uint32
+	// mode is the mode the round's memory was made in; a change of mode forgets it.
+	mode    Mode
 	answers int
 	counted bool
-	// lastAnswer is the min_payment of the last answer sent; sending it again is a re-send, not a new answer.
+	// lastAnswer is the price (min_payment, or the seat fee) of the last answer sent; sending it again is a re-send, not a new answer.
 	lastAnswer *big.Int
 }
 
@@ -50,9 +52,18 @@ func (s *roundState) recordAnswer(p *big.Int) {
 
 var rounds roundState
 
-func stateFor(round uint32) *roundState {
-	if rounds.round != round {
-		rounds = roundState{round: round}
+// stateFor is the memory of a round. A round whose mode changed (the treasury was upgraded while it was
+// open) starts afresh, but the record of the last send keeps its round, time, transaction and attempt
+// count: the lagging-view guard and the limit on sends must hold across the change, or the next pass
+// could post a second collateral. Only the price and the collateral it carries are forgotten, since a
+// min_payment and a seat fee are not comparable, and a bid refunded at the upgrade is then not settled
+// by a request it never made.
+func stateFor(round uint32, mode Mode) *roundState {
+	if rounds.round != round || rounds.mode != mode {
+		if rounds.round == round {
+			sent.minPayment, sent.collateral = nil, nil
+		}
+		rounds = roundState{round: round, mode: mode}
 	}
 	return &rounds
 }

@@ -51,6 +51,22 @@ func LoadRequest(c *cell.Cell) Request {
 // OpRequestLoan is op::request_loan in the contract's contracts/imports/constants.fc.
 const OpRequestLoan = 0x36335da9
 
+// RequestBodyV2 builds the request_loan_v2 body of the seat fee auction: the seat fee the borrower offers
+// for the loan replaces min_payment, and max_stake is required, 0 for no cap. The pool floor is not in
+// the body: the treasury sets it for every loan.
+func RequestBodyV2(queryID uint64, roundSince uint32, loan, seatFee, maxStake *big.Int,
+	newStakeMsg *cell.Cell) *cell.Cell {
+	return cell.BeginCell().
+		MustStoreUInt(OpRequestLoanV2, 32).
+		MustStoreUInt(queryID, 64).
+		MustStoreUInt(uint64(roundSince), 32).
+		MustStoreBigCoins(loan).
+		MustStoreBigCoins(seatFee).
+		MustStoreBigCoins(maxStake).
+		MustStoreRef(newStakeMsg).
+		EndCell()
+}
+
 // RequestValue is what a request_loan message must carry. The treasury keeps
 // value - request fee as collateral and refuses the request unless that covers
 // min_payment + max_punishment + seat_fee, plus fee::min_burn while a borrower fee is in force; any own
@@ -107,6 +123,13 @@ func CapFits(maxStake, loan, held *big.Int) bool {
 // it is re-sent to carry the current value. So is the cap.
 func (r Request) Unchanged(loan, minPayment *big.Int, rewardShare uint16, maxStake *big.Int) bool {
 	return r.MinPayment.Cmp(minPayment) == 0 && r.RewardShare == rewardShare && r.LoanAmount.Cmp(loan) == 0 &&
+		r.MaxStake.Cmp(maxStake) == 0
+}
+
+// UnchangedSeat is Unchanged for the seat fee auction: the stored MinPayment is the pool floor the
+// treasury set, not something this borrower bids, so it is not compared; the seat fee is.
+func (r Request) UnchangedSeat(loan, seatFee *big.Int, rewardShare uint16, maxStake *big.Int) bool {
+	return r.SeatFee.Cmp(seatFee) == 0 && r.RewardShare == rewardShare && r.LoanAmount.Cmp(loan) == 0 &&
 		r.MaxStake.Cmp(maxStake) == 0
 }
 

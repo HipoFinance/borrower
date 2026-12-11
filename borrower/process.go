@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xssnick/tonutils-go/address"
@@ -40,7 +41,7 @@ func Process() (wait time.Duration) {
 
 	validatorsElectedFor, _, _, currentVsetHash, nextRoundSince, _ := loadBlockchainConfig(api, ctx, mainchainInfo)
 
-	participations, _, _, _, _, _ := loadTreasuryState(api, ctx, mainchainInfo, treasuryAddress)
+	participations := loadParticipations(api, ctx, mainchainInfo, treasuryAddress)
 
 	participateSince := getParticipateSince(api, ctx, mainchainInfo, treasuryAddress)
 
@@ -229,13 +230,18 @@ func RequestLoan() (wait time.Duration) {
 	validatorsElectedFor, minStake, maxStakeFactor, _, nextRoundSince, stakeHeldFor :=
 		loadBlockchainConfig(api, ctx, mainchainInfo)
 
-	participations, stopped, borrowerFee, protocolShare, floors, seatFee := loadTreasuryState(api, ctx, mainchainInfo,
-		treasuryAddress)
-	if protocolShare == nil {
-		panic("Error, the treasury has no protocol-set reward share (index 26 of get_treasury_state); " +
-			"this borrower needs a treasury from 2026-09-21 or later")
+	bid := rememberSeat(loadBidState(api, ctx, mainchainInfo, treasuryAddress))
+	seat := bid.Mode == ModeSeat
+	participations, stopped, borrowerFee, floors, seatFee := bid.Participations, bid.Stopped, bid.BorrowerFee,
+		bid.Floors, bid.SeatFee
+	var rewardShare uint16
+	if bid.Mode != ModeNone {
+		if bid.RewardShare == nil {
+			panic("Error, the treasury has no protocol-set reward share (index 26 of get_treasury_state); " +
+				"this borrower needs a treasury from 2026-09-21 or later")
+		}
+		rewardShare = *bid.RewardShare
 	}
-	rewardShare := *protocolShare
 
 	formattedNextRoundSince := time.Unix(int64(nextRoundSince), 0).Format(TimeFormat)
 
@@ -243,6 +249,9 @@ func RequestLoan() (wait time.Duration) {
 
 	if !config.Borrow.Active {
 		return notSending(0, "↩️", "Borrow config is inactive")
+	}
+	if bid.NoBid != "" {
+		return notSending(0, "⚠️ ", bid.NoBid)
 	}
 
 	adnlAddressBigInt := loadAdnlAddress(config.ValidatorEngine.AdnlAddress)
@@ -256,8 +265,19 @@ func RequestLoan() (wait time.Duration) {
 	loanAddress := loadLoanAddress(validatorAddress, treasuryAddress, nextRoundSince, api, ctx, mainchainInfo)
 
 	stake, loan, minPayment, maxStake, maxFactor := loadBorrowConfig(config.Borrow, minStake, maxStakeFactor)
+	if !seat && config.Borrow.MinPayment == "" {
+		// Optional only against a treasury in seat mode; before it, min_payment is what is bid.
+		panic("Error, invalid min payment")
+	}
+	var seatCfg SeatConfig
+	if seat {
+		var err error
+		if seatCfg, err = LoadSeatConfig(config.Borrow); err != nil {
+			panic(fmt.Sprintf("Error in reading borrower.yaml: %v", err))
+		}
+	}
 
-	answering, err := LoadAnswering(config.Borrow, minPayment)
+	answering, err := LoadAnswering(answeringConfig(config.Borrow, seat), minPayment)
 	if err != nil {
 		panic(fmt.Sprintf("Error in reading borrower.yaml: %v", err))
 	}
@@ -272,7 +292,7 @@ func RequestLoan() (wait time.Duration) {
 		maxStake = raised
 	}
 
-	requestLoanFee := getRequestLoanFee(api, ctx, mainchainInfo, treasuryAddress)
+	requestLoanFee, feeSlack := getRequestLoanFee(api, ctx, mainchainInfo, treasuryAddress)
 
 	if stopped {
 		return notSending(0, "🔲", "Treasury is stopped")
@@ -288,7 +308,7 @@ func RequestLoan() (wait time.Duration) {
 
 	// Old or new rules, per round. Only a missing getter (exit code 11) means old rules; any other
 	// failure retries the pass, and a round that has seen the getter answer never goes back.
-	state := stateFor(nextRoundSince)
+	state := stateFor(nextRoundSince, bid.Mode)
 	auction, auctionErr := getAuctionClose(api, ctx, mainchainInfo, treasuryAddress, nextRoundSince)
 	newRules, failed := resolveRules(auctionErr)
 	if failed != nil {
@@ -308,41 +328,106 @@ func RequestLoan() (wait time.Duration) {
 		return notSending(wait, "⏩", fmt.Sprintf("The treasury accepts no loan requests for round %v now",
 			formattedNextRoundSince))
 	}
-
-	// The operator's consent to the seat fee: above borrow.max_seat_fee (0 unless set) nothing is sent, so
-	// a fee raised by the treasury's governor is never paid without the operator having agreed to it.
-	if why := SeatFeeRefusal(seatFee, maxSeatFeeOf(config.Borrow)); why != "" {
-		return notSending(0, "⛔", why)
+	if seat && !newRules {
+		return notSending(0, "⚠️ ", "The treasury bids by seat fee but has no get_auction_close; this is not a "+
+			"treasury the borrower knows")
 	}
 
-	collateral, _ := SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
-		return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
-	})
-	if !CoversMinStake(collateral, loan, minStake) {
-		return notSending(0, "⚠️ ", fmt.Sprintf("A loan of %v GRAM with %v GRAM of collateral is under the "+
-			"network's min_stake of %v GRAM plus 1; the treasury would refuse it. Raise borrow.loan or borrow.stake",
-			tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(collateral).String(), tlb.FromNanoTON(minStake).String()))
+	// What a standing request is compared on, and what the next send carries as its price: min_payment, or
+	// in seat mode the seat fee.
+	var (
+		standing   *Request
+		answer     *big.Int
+		collateral *big.Int
+		price      *big.Int
+		seatIn     SeatInputs
+		seatTerms  SeatTerms
+		seatBid    SeatBid
+	)
+	// sizeSeat sizes the seat bid at fee f, and says why it cannot be sent when it cannot.
+	sizeSeat := func(f *big.Int) (string, bool) {
+		seatBid = SizeSeatBid(seatIn, seatTerms, f)
+		if !seatBid.OK {
+			return seatBid.Refusal, false
+		}
+		collateral = seatBid.Collateral
+		return "", true
 	}
 
-	// The treasury refuses a bid below its min_efficiency and bounces the collateral. Sending it anyway
-	// would only be refused again on every retry, and the validator would sit the round out without
-	// saying why.
-	if why := CheckEfficiencyFloor(minPayment, loan, floors); why != "" {
-		return notSending(0, "⚠️ ", why)
-	}
+	if seat {
+		standing = loadStandingRequest(participation, validatorKey)
+		posted := big.NewInt(0)
+		if standing != nil {
+			posted = standing.StakeAmount
+		}
+		flat, prop := loadPunishmentParams(api, ctx, mainchainInfo)
+		seatIn = SeatInputs{Loan: loan, Stake: stake, MaxStake: maxStake, Posted: posted, Slack: feeSlack,
+			RMin: bid.MinSeatRate, RPool: bid.PoolFloorRate, BorrowerFee: borrowerFee, Flat: flat, Prop: prop,
+			MaxSeatFee: maxSeatFeeOf(config.Borrow), Cfg: seatCfg,
+			Punishment: func(s *big.Int) *big.Int {
+				return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
+			}}
+		if standing != nil {
+			seatIn.Standing = standing
+		}
+		var why string
+		if seatTerms, why = PlanSeatTerms(seatIn); why != "" {
+			return notSending(0, "⛔", why)
+		}
+		if seatTerms.Lifted {
+			log.Printf("   ℹ️  borrow.seat_rate of %v is below the treasury's minimum of %v; bidding the "+
+				"minimum, which max_seat_rate covers", RateString(seatCfg.Rate), RateString(bid.MinSeatRate))
+		}
+		price = seatTerms.FBid
+		if why, ok := sizeSeat(price); !ok {
+			return notSending(0, "⚠️ ", why)
+		}
+		if !CoversMinStake(collateral, loan, minStake) {
+			return notSending(0, "⚠️ ", fmt.Sprintf("A loan of %v GRAM with %v GRAM of collateral is under the "+
+				"network's min_stake of %v GRAM plus 1; the treasury would refuse it. Raise borrow.loan",
+				tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(collateral).String(), tlb.FromNanoTON(minStake).String()))
+		}
+	} else {
+		// The operator's consent to the seat fee: above borrow.max_seat_fee (0 unless set) nothing is sent, so
+		// a fee raised by the treasury's governor is never paid without the operator having agreed to it.
+		if why := SeatFeeRefusal(seatFee, maxSeatFeeOf(config.Borrow)); why != "" {
+			return notSending(0, "⛔", why)
+		}
 
-	standing := loadStandingRequest(participation, validatorKey)
+		collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
+			return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
+		})
+		if !CoversMinStake(collateral, loan, minStake) {
+			return notSending(0, "⚠️ ", fmt.Sprintf("A loan of %v GRAM with %v GRAM of collateral is under the "+
+				"network's min_stake of %v GRAM plus 1; the treasury would refuse it. Raise borrow.loan or borrow.stake",
+				tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(collateral).String(), tlb.FromNanoTON(minStake).String()))
+		}
+
+		// The treasury refuses a bid below its min_efficiency and bounces the collateral. Sending it anyway
+		// would only be refused again on every retry, and the validator would sit the round out without
+		// saying why.
+		if why := CheckEfficiencyFloor(minPayment, loan, floors); why != "" {
+			return notSending(0, "⚠️ ", why)
+		}
+
+		standing = loadStandingRequest(participation, validatorKey)
+		price = minPayment
+	}
 
 	// Answering: under new rules with respond on, a standing request that another request outranks is
-	// replaced by one above the best request the ceiling can beat. Otherwise minPayment is untouched.
-	var answer *big.Int
+	// replaced by one above the best request the ceiling can beat. Otherwise minPayment is untouched. In seat
+	// mode the same holds for the seat fee, and the ceiling is max_seat_rate.
 	if newRules && answering.Respond {
 		if !state.counted {
 			// A failed recount is retried on the next pass. Until one succeeds no answer is sent; the first
 			// send and the standing check still work.
+			extract := requestLoanMinPayment
+			if seat {
+				extract = requestLoanV2SeatFee
+			}
 			if n, ok := recountAnswers(func() ([]*big.Int, error) {
-				return loadSentMinPayments(api, ctx, mainchainInfo, w.Address(), treasuryAddress, nextRoundSince,
-					int64(nextRoundSince)-2*int64(validatorsElectedFor))
+				return loadSentPrices(api, ctx, mainchainInfo, w.Address(), treasuryAddress, nextRoundSince,
+					int64(nextRoundSince)-2*int64(validatorsElectedFor), extract)
 			}); ok {
 				state.answers, state.counted = n, true
 				log.Printf("   🔢 Answers counted for round %v: %v", formattedNextRoundSince, state.answers)
@@ -358,32 +443,58 @@ func RequestLoan() (wait time.Duration) {
 		}
 		if standing != nil {
 			// Our last send is in the view, outranked or not: it is not a refused request to send again.
-			if sent.settle(nextRoundSince, standing, loan, rewardShare, maxStake) {
+			if (seat && sent.settleSeat(nextRoundSince, standing, loan, rewardShare, maxStake)) ||
+				(!seat && sent.settle(nextRoundSince, standing, loan, rewardShare, maxStake)) {
 				log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
 				sent = sendRecord{}
 			}
-			var target *big.Int
-			target, answer = considerAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
-				standing, passAnswering, state, loan, minPayment, formattedNextRoundSince)
-			if target.Cmp(minPayment) != 0 {
-				// What is sent differs from the configured bid, so the collateral is sized for what is sent.
-				minPayment = target
-				collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
-					return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
-				})
+			if seat {
+				var target *big.Int
+				target, answer = considerSeatAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
+					standing, passAnswering, state, loan, seatTerms, seatCfg.Step, formattedNextRoundSince)
+				if target.Cmp(price) != 0 {
+					// What is sent differs from the configured bid, so the collateral is sized for what is sent.
+					price = target
+					if why, ok := sizeSeat(price); !ok {
+						return notSending(0, "⚠️ ", why)
+					}
+				}
+			} else {
+				var target *big.Int
+				target, answer = considerAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
+					standing, passAnswering, state, loan, minPayment, formattedNextRoundSince)
+				if target.Cmp(minPayment) != 0 {
+					// What is sent differs from the configured bid, so the collateral is sized for what is sent.
+					minPayment, price = target, target
+					collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
+						return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
+					})
+				}
 			}
 		}
 	}
 	// A standing request is kept only while it is the bid this config makes AND its collateral still
 	// covers what the treasury checks: a higher punishment or more own stake needs a top-up.
-	if standing != nil && standing.Unchanged(loan, minPayment, rewardShare, maxStake) &&
+	if standing != nil && ((seat && standing.UnchangedSeat(loan, price, rewardShare, maxStake)) ||
+		(!seat && standing.Unchanged(loan, minPayment, rewardShare, maxStake))) &&
 		standing.StakeAmount.Cmp(collateral) >= 0 {
 		if sent.round == nextRoundSince {
 			log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
 			sent = sendRecord{}
 		}
+		if seat && seatBid.Consent != "" {
+			// Nothing is sent, so this is a warning: the standing request's collateral can buy more seat fee
+			// than borrow.max_seat_fee allows.
+			log.Printf("   ⚠️  The standing request: %v", seatBid.Consent)
+		}
 		log.Printf("   ⏩ Already participated in round %v", formattedNextRoundSince)
 		return recheck(wait)
+	}
+	if seat && seatBid.Consent != "" {
+		return notSending(0, "⛔", seatBid.Consent)
+	}
+	if seat && seatBid.Lowering != "" {
+		log.Printf("   ⬇️  %v", seatBid.Lowering)
 	}
 	if sent.round == nextRoundSince {
 		// Our last send has not produced the bid it carried. Before calling it refused, make sure this
@@ -402,6 +513,9 @@ func RequestLoan() (wait time.Duration) {
 		log.Printf("   ❌ The request sent for round %v is not standing: the treasury refused it or it never "+
 			"left the wallet%v. Sending again (%v of %v)", formattedNextRoundSince, seatFeeNote(seatFee),
 			sent.attempts+1, maxSends)
+	} else if standing != nil && seat {
+		log.Printf("   ✏️  Updating last request to seat fee: %v GRAM, reward_share: %v, loan: %v, max_stake: %v",
+			tlb.FromNanoTON(price).String(), rewardShare, loan, maxStake)
 	} else if standing != nil {
 		log.Printf("   ✏️  Updating last request to min_payment: %v, reward_share: %v, loan: %v, max_stake: %v",
 			minPayment, rewardShare, loan, maxStake)
@@ -437,7 +551,7 @@ func RequestLoan() (wait time.Duration) {
 	held := new(big.Int).Add(staked, requestLoanFee)
 	// And one whose loan + collateral is below min_request_stake, the same way. staked, not held: the
 	// treasury keeps the request fee out of the collateral it checks.
-	if why := CheckRequestStakeFloor(loan, staked, floors); why != "" {
+	if why := CheckRequestStakeFloorFor(seat, loan, staked, floors); why != "" {
 		return notSending(0, "⚠️ ", why)
 	}
 	if !CapFits(maxStake, loan, held) {
@@ -456,6 +570,17 @@ func RequestLoan() (wait time.Duration) {
 			tlb.FromNanoTON(need).String(), tlb.FromNanoTON(balance).String()))
 	}
 
+	if DryRun && seat {
+		log.Printf("   🧪 Dry run: would request a loan of %v GRAM at seat fee %v GRAM, sending %v GRAM, "+
+			"for validation round %v", tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(price).String(),
+			tlb.FromNanoTON(value).String(), formattedNextRoundSince)
+		for _, line := range describeSeatBid(seatIn, seatTerms, seatBid) {
+			log.Printf("   🧪 %v", line)
+		}
+		log.Printf("   🧪 %v", describeCap(maxStake))
+		log.Printf("   🧪 Stopping before the validator engine is configured or the wallet sends anything")
+		return
+	}
 	if DryRun {
 		log.Printf("   🧪 Dry run: would request a loan of %v GRAM at min_payment %v, sending %v GRAM, "+
 			"for validation round %v", tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(minPayment).String(),
@@ -480,7 +605,13 @@ func RequestLoan() (wait time.Duration) {
 	// From the accrual-pricing treasury release on, min_payment is scaled to everything the treasury
 	// lends the loan, leftover included, so the rate is what this bid promises -- see "Pricing a bid"
 	// in the README.
-	log.Printf("   🏷  Bid: %v", BidRate(minPayment, loan))
+	if seat {
+		for _, line := range describeSeatBid(seatIn, seatTerms, seatBid) {
+			log.Printf("   🏷  %v", line)
+		}
+	} else {
+		log.Printf("   🏷  Bid: %v", BidRate(minPayment, loan))
+	}
 	log.Printf("   🧢 %v", describeCap(maxStake))
 	if seatFee.Sign() > 0 {
 		log.Printf("   💺 Seat fee: %v GRAM, stated in the request and counted in the collateral",
@@ -493,7 +624,13 @@ func RequestLoan() (wait time.Duration) {
 
 	newStakeMsg := buildNewStakeMsg(publicKey, nextRoundSince, maxFactor, adnlAddressBigInt, signature)
 
-	payload := RequestBody(uint64(time.Now().Unix()), nextRoundSince, loan, minPayment, maxStake, seatFee, newStakeMsg)
+	var payload *cell.Cell
+	if seat {
+		payload = RequestBodyV2(uint64(time.Now().Unix()), nextRoundSince, loan, price, maxStake, newStakeMsg)
+	} else {
+		payload = RequestBody(uint64(time.Now().Unix()), nextRoundSince, loan, minPayment, maxStake, seatFee,
+			newStakeMsg)
+	}
 
 	message := BuildRequestMessage(treasuryAddress, value, payload)
 
@@ -509,7 +646,7 @@ func RequestLoan() (wait time.Duration) {
 		}
 		// Sent is not standing: the treasury may still refuse it. Look again shortly, while there is time
 		// to send again before bidding closes.
-		sent.record(nextRoundSince, minPayment, staked, time.Now())
+		sent.record(nextRoundSince, price, staked, time.Now())
 	}
 
 	var tx *tlb.Transaction
@@ -547,7 +684,7 @@ type sendRecord struct {
 	round    uint32
 	attempts int
 	at       time.Time
-	// minPayment is the min_payment the last send carried.
+	// minPayment is the price the last send carried: its min_payment, or in seat mode its seat fee.
 	minPayment *big.Int
 	// collateral is the stake amount the treasury holds for our request once that send lands.
 	collateral *big.Int
@@ -590,6 +727,24 @@ func (s sendRecord) settle(round uint32, standing *Request, loan *big.Int, rewar
 		return false
 	}
 	switch standing.MinPayment.Cmp(s.minPayment) {
+	case 1:
+		return true
+	case 0:
+		return standing.StakeAmount.Cmp(s.collateral) >= 0
+	}
+	return false
+}
+
+// settleSeat is settle for the seat fee auction: the request standing is at no lower seat fee than that
+// send, or at the same fee with at least its collateral. The stored MinPayment is the treasury's pool
+// floor and is not compared.
+func (s sendRecord) settleSeat(round uint32, standing *Request, loan *big.Int, rewardShare uint16,
+	maxStake *big.Int) bool {
+	if s.round != round || s.minPayment == nil || s.collateral == nil || standing == nil ||
+		!standing.UnchangedSeat(loan, standing.SeatFee, rewardShare, maxStake) {
+		return false
+	}
+	switch standing.SeatFee.Cmp(s.minPayment) {
 	case 1:
 		return true
 	case 0:
@@ -748,9 +903,9 @@ func loadBlockchainConfig(api ton.APIClientWrapped, ctx context.Context, maincha
 	return validatorsElectedFor, minStake, maxStakeFactor, currentVsetHash, nextRoundSince, stakeHeldFor
 }
 
-func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
-	treasuryAddress *address.Address) (*cell.Dictionary, bool, uint16, *uint16, *AuctionFloors, *big.Int) {
-
+// runTreasuryState runs get_treasury_state on an active treasury.
+func runTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
+	treasuryAddress *address.Address) *ton.ExecutionResult {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -767,54 +922,173 @@ func loadTreasuryState(api ton.APIClientWrapped, ctx context.Context, mainchainI
 	if err != nil {
 		panic(fmt.Sprintf("Error in getting treasury state: %v", err))
 	}
+	return treasuryState
+}
 
-	// get_treasury_state is append-only since the 2026-09-07 release (it no longer mirrors storage
-	// order). The 33 values are (a treasury before the seat fee release has 31, without indices 31 and 32):
-	//
-	//    0 total_coins             8 rounds_imbalance    16 halter             24 mid_rate
-	//    1 total_tokens            9 stopped?            17 governor           25 mid_round
-	//    2 total_staking          10 instant_mint?       18 proposed_governor  26 reward_share
-	//    3 total_unstaking        11 loan_codes          19 governance_fee     27 total_request_fees
-	//    4 total_borrowers_stake  12 previous_rate       20 borrower_fee       28 min_efficiency
-	//    5 deficit                13 current_rate        21 collection_codes   29 min_request_stake
-	//    6 parent                 14 window_duration     22 bill_codes         30 stake_cap_floor
-	//    7 participations         15 last_settled_round  23 old_parents
-	//   31 seat_fee            32 seat_fee_recipient
-	//
-	// This reads 7, 9, 20, 26 and 28-31. The tuple has been append-only since the 2026-09-07 release, so
-	// these indices hold; a shift would show up as tonutils-go's "incorrect result type" on the first
-	// read below, because the value landing at index 7 stops being a cell. Check the tuple against
-	// contract/contracts/treasury.fc's get_treasury_state before assuming the node is at fault.
-	var participations *cell.Dictionary
-	if !treasuryState.MustIsNil(7) {
-		participations, err = treasuryState.MustCell(7).MustBeginParse().ToDict(32)
+// loadParticipations is all that Process reads of get_treasury_state: the list of rounds, index 7. The
+// round messages need nothing else, so nothing in any other value can stop them. A strict read of a new
+// index added here once stopped them for every round (September 2026); see TestProcessReadsOnlyIndex7.
+func loadParticipations(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
+	treasuryAddress *address.Address) *cell.Dictionary {
+	participations, err := participationsOf(runTreasuryState(api, ctx, mainchainInfo, treasuryAddress))
+	if err != nil {
+		panic(fmt.Sprintf("Error in loading participations dictionary: %v", err))
 	}
+	return participations
+}
+
+// participationsOf reads index 7 of get_treasury_state, nil when there are no rounds. A value at index 7
+// that is not a cell or nil shows up as tonutils-go's "incorrect result type": check the tuple against
+// contract/contracts/treasury.fc's get_treasury_state before assuming the node is at fault.
+func participationsOf(state *ton.ExecutionResult) (participations *cell.Dictionary, err error) {
+	if !state.MustIsNil(7) {
+		participations, err = state.MustCell(7).MustBeginParse().ToDict(32)
+	}
+	return
+}
+
+// BidState is what a bidding pass reads of get_treasury_state, with the mode it implies.
+type BidState struct {
+	Mode           Mode
+	Participations *cell.Dictionary
+	Stopped        bool
+	BorrowerFee    uint16
+	// RewardShare is nil on a treasury without index 26, which RequestLoan refuses to bid on.
+	RewardShare *uint16
+	Floors      *AuctionFloors
+	// SeatFee is the flat seat fee of a min_payment mode treasury, 0 in seat mode.
+	SeatFee *big.Int
+	// MinSeatRate and PoolFloorRate are indices 33 and 34, set in seat mode only.
+	MinSeatRate, PoolFloorRate *big.Int
+	// NoBid is why nothing is bid this pass, "" when something may be.
+	NoBid string
+}
+
+// intAt reads an integer at an index without panicking.
+func intAt(state *ton.ExecutionResult, i uint) (*big.Int, error) {
+	if int(i) >= len(state.AsTuple()) {
+		return nil, fmt.Errorf("index %d is missing", i)
+	}
+	return state.Int(i)
+}
+
+// ReadBidState reads what bidding needs from get_treasury_state. The tuple has been append-only since the
+// 2026-09-07 release (it no longer mirrors storage order). Its 35 values are (a treasury before the seat
+// fee release has 31, one before the seat fee auction 33):
+//
+//	 0 total_coins             8 rounds_imbalance    16 halter             24 mid_rate
+//	 1 total_tokens            9 stopped?            17 governor           25 mid_round
+//	 2 total_staking          10 instant_mint?       18 proposed_governor  26 reward_share
+//	 3 total_unstaking        11 loan_codes          19 governance_fee     27 total_request_fees
+//	 4 total_borrowers_stake  12 previous_rate       20 borrower_fee       28 min_efficiency
+//	 5 deficit                13 current_rate        21 collection_codes   29 min_request_stake
+//	 6 parent                 14 window_duration     22 bill_codes         30 stake_cap_floor
+//	 7 participations         15 last_settled_round  23 old_parents
+//	31 seat_fee            32 seat_fee_recipient   33 min_seat_rate    34 pool_floor_rate
+//
+// In min_payment mode (31 to 34 values) this reads 7, 9, 20, 26 and 28-31 exactly as v2.5.0 did. In seat
+// mode (35 or more) it also reads 33 and 34, with a type and range check on each, and refuses while 28
+// or 31 is non-zero: such a treasury still means an efficiency floor or a flat fee, and is never sent
+// the new message. Fewer than 31 values is a treasury this version does not know.
+func ReadBidState(state *ton.ExecutionResult) BidState {
+	n := len(state.AsTuple())
+	b := BidState{Mode: ModeOf(n), SeatFee: new(big.Int)}
+	if b.Mode == ModeNone {
+		b.NoBid = fmt.Sprintf("The treasury's get_treasury_state has %d values, fewer than the 31 this version "+
+			"of the borrower knows. Check borrow's treasury address, or update the borrower", n)
+		return b
+	}
+
+	if b.Mode == ModeSeat {
+		for _, i := range []uint{auctionFloorsIndex, seatFeeIndex} {
+			v, err := intAt(state, i)
+			if err != nil {
+				b.NoBid = fmt.Sprintf("Cannot read get_treasury_state index %d: %v", i, err)
+				return b
+			}
+			if v.Sign() != 0 {
+				b.NoBid = fmt.Sprintf("get_treasury_state index %d is %v, so this treasury still means a "+
+					"min_efficiency or a flat seat fee, which the seat fee auction bid does not carry. Nothing "+
+					"is sent", i, v)
+				return b
+			}
+		}
+		for _, i := range []struct {
+			index uint
+			name  string
+			limit *big.Int // the largest value allowed
+			dst   **big.Int
+		}{
+			{minSeatRateIndex, "min_seat_rate", big.NewInt(1_000_000), &b.MinSeatRate},
+			{poolFloorRateIndex, "pool_floor_rate", big.NewInt(1<<24 - 1), &b.PoolFloorRate},
+		} {
+			v, err := intAt(state, i.index)
+			if err != nil {
+				b.NoBid = fmt.Sprintf("Cannot read %v (get_treasury_state index %d): %v", i.name, i.index, err)
+				return b
+			}
+			if v.Sign() < 0 || v.Cmp(i.limit) > 0 {
+				b.NoBid = fmt.Sprintf("%v (get_treasury_state index %d) is %v, out of range", i.name, i.index, v)
+				return b
+			}
+			*i.dst = v
+		}
+	}
+
+	var err error
+	b.Participations, err = participationsOf(state)
 	if err != nil {
 		panic(fmt.Sprintf("Error in loading participations dictionary: %v", err))
 	}
 
-	stopped := treasuryState.MustInt(9).Cmp(big.NewInt(0)) != 0
+	b.Stopped = state.MustInt(9).Cmp(big.NewInt(0)) != 0
 
 	// Index 20, right after governance_fee. Out of 65535 of a borrower's contractual share of the
 	// round reward, charged on top of what the pool takes and paid out of the borrower's own funds.
 	// Zero disables it entirely, floor included.
-	borrowerFee := uint16(treasuryState.MustInt(20).Uint64())
+	b.BorrowerFee = uint16(state.MustInt(20).Uint64())
 
 	// Index 26: the reward share every loan carries, set by the protocol since the 2026-09-21
 	// release. Nil on a treasury without it, which RequestLoan refuses to bid on: such a treasury still
-	// expects the share in the request, and this borrower no longer sends one. Process does not need
-	// it, and keeps driving rounds either way.
-	var rewardShare *uint16
-	if len(treasuryState.AsTuple()) > rewardShareIndex {
-		share := uint16(treasuryState.MustInt(rewardShareIndex).Uint64())
-		rewardShare = &share
+	// expects the share in the request, and this borrower no longer sends one.
+	if n > rewardShareIndex {
+		share := uint16(state.MustInt(rewardShareIndex).Uint64())
+		b.RewardShare = &share
 	}
 
 	// Indices 28-30: the auction floors, since the auction-floors release. Nil on a treasury without
 	// them, which enforces none of them.
 	// Index 31: the seat fee, since the seat fee release. 0 on a treasury without it, which charges none.
-	return participations, stopped, borrowerFee, rewardShare, loadAuctionFloors(treasuryState),
-		loadSeatFee(treasuryState)
+	b.Floors = loadAuctionFloors(state)
+	b.SeatFee = loadSeatFee(state)
+	return b
+}
+
+// seatSeen is set once a treasury of the seat kind (35 values or more) has been read in this process. From
+// then on a shorter tuple is a failed read, never a return to the old rules: a lagging liteserver that
+// still shows the treasury before its upgrade would otherwise send the old message to the upgraded
+// treasury, or make the pass forget the send it is waiting to see. A restart forgets it.
+var seatSeen atomic.Bool
+
+// rememberSeat applies seatSeen to a bid state: seat mode is noted, and any other mode after it holds the
+// bid with a line that says why.
+func rememberSeat(b BidState) BidState {
+	if b.Mode == ModeSeat {
+		seatSeen.Store(true)
+		return b
+	}
+	if seatSeen.Load() {
+		b.Mode = ModeNone
+		b.NoBid = fmt.Sprintf("ALERT: get_treasury_state returned a tuple that is not the seat auction treasury's, " +
+			"after this process had read one. Treating it as a failed read (a lagging liteserver, or a " +
+			"treasury rollback: restart the borrower to bid under the old rules). Nothing is sent")
+	}
+	return b
+}
+
+func loadBidState(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
+	treasuryAddress *address.Address) BidState {
+	return ReadBidState(runTreasuryState(api, ctx, mainchainInfo, treasuryAddress))
 }
 
 const rewardShareIndex = 26
@@ -863,8 +1137,29 @@ func getMaxPunishment(api ton.APIClientWrapped, ctx context.Context, mainchainIn
 	return maxPunishment.MustInt(0)
 }
 
+// configReader is the part of the API loadPunishmentParams needs.
+type configReader interface {
+	GetBlockchainConfig(ctx context.Context, block *ton.BlockIDExt, onlyParams ...int32) (*tlb.BlockchainConfig, error)
+}
+
+// loadPunishmentParams reads config 40 for the seat bid's collateral: the flat and proportional fines, as
+// the contract's punishment_params reads them. Config 40 is absent on mainnet, and asking a liteserver for
+// an absent parameter by number is an error in tonutils-go, so the whole config is read and 40 looked up
+// in it: absent means the fallback of 101 GRAM and 0.
+func loadPunishmentParams(api configReader, ctx context.Context, mainchainInfo *ton.BlockIDExt) (
+	flat, prop *big.Int) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	blockchainConfig, err := api.GetBlockchainConfig(ctx, mainchainInfo)
+	if err != nil {
+		panic(fmt.Sprintf("Error in getting the punishment config: %v", err))
+	}
+	return PunishmentParams(blockchainConfig.Get(ConfigPunishment))
+}
+
 func getRequestLoanFee(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
-	treasuryAddress *address.Address) *big.Int {
+	treasuryAddress *address.Address) (attached, slack *big.Int) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -891,7 +1186,8 @@ func getRequestLoanFee(api ton.APIClientWrapped, ctx context.Context, mainchainI
 	// the request. Nothing is lost to it: whatever the fee does not take becomes collateral and comes
 	// back with loan_result.
 	fee := treasuryFees.MustInt(0)
-	return new(big.Int).Add(fee, new(big.Int).Div(fee, big.NewInt(10)))
+	slack = new(big.Int).Div(fee, big.NewInt(10))
+	return new(big.Int).Add(fee, slack), slack
 }
 
 func loadAdnlAddress(adnlAddress string) *big.Int {
@@ -1010,9 +1306,14 @@ func loadBorrowConfig(config Borrow, minStake *big.Int, maxStakeFactor uint32) (
 		loan = tlb.FromNanoTON(minStake)
 	}
 
-	minPayment, err := tlb.FromTON(config.MinPayment)
-	if err != nil {
-		panic("Error, invalid min payment")
+	// Empty is allowed here since the seat fee auction, where min_payment is not used; RequestLoan
+	// refuses it in the older mode, where it still is.
+	minPayment := tlb.FromNanoTON(big.NewInt(0))
+	if config.MinPayment != "" {
+		var err error
+		if minPayment, err = tlb.FromTON(config.MinPayment); err != nil {
+			panic("Error, invalid min payment")
+		}
 	}
 
 	// Absent from a config written before the stake cap: no cap, which is what 0 means on the wire.
@@ -1186,11 +1487,12 @@ func isIgnored(addr *big.Int, ignore []*big.Int) bool {
 	return false
 }
 
-// loadSentMinPayments reads, oldest first, the min_payment of every request_loan this wallet sent to
-// the treasury for the round, from the wallet's transactions back to since (unix seconds), so that a
-// restart does not reset the count of answers.
-func loadSentMinPayments(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
-	walletAddress, treasuryAddress *address.Address, roundSince uint32, since int64) (sends []*big.Int, err error) {
+// loadSentPrices reads, oldest first, the price (min_payment, or the seat fee) of every request this wallet
+// sent to the treasury for the round, from the wallet's transactions back to since (unix seconds), so that
+// a restart does not reset the count of answers. extract reads the price of one message body.
+func loadSentPrices(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
+	walletAddress, treasuryAddress *address.Address, roundSince uint32, since int64,
+	extract func(*cell.Cell, uint32) (*big.Int, bool)) (sends []*big.Int, err error) {
 	// A liteserver that has pruned the old block, or any read failing, is a failed recount to retry.
 	defer func() {
 		if r := recover(); r != nil {
@@ -1207,7 +1509,7 @@ func loadSentMinPayments(api ton.APIClientWrapped, ctx context.Context, mainchai
 	return scanSent(func(lt uint64, hash []byte, limit uint32) ([]*tlb.Transaction, error) {
 		return api.ListTransactions(ctx, walletAddress, limit, lt, hash)
 	}, account.LastTxLT, account.LastTxHash, since, func(tx *tlb.Transaction) ([]*big.Int, error) {
-		return sentInTransaction(tx, treasuryAddress, roundSince)
+		return sentInTransaction(tx, treasuryAddress, roundSince, extract)
 	})
 }
 
@@ -1265,9 +1567,10 @@ func scanSent(list func(lt uint64, hash []byte, limit uint32) ([]*tlb.Transactio
 	return all, nil
 }
 
-// sentInTransaction is the min_payment of each request_loan for the round that a wallet transaction
-// sent to the treasury.
-func sentInTransaction(tx *tlb.Transaction, treasuryAddress *address.Address, roundSince uint32) ([]*big.Int, error) {
+// sentInTransaction is the price of each request for the round that a wallet transaction sent to the
+// treasury, as extract reads it from the body.
+func sentInTransaction(tx *tlb.Transaction, treasuryAddress *address.Address, roundSince uint32,
+	extract func(*cell.Cell, uint32) (*big.Int, bool)) ([]*big.Int, error) {
 	if tx.IO.Out == nil {
 		return nil, nil
 	}
@@ -1275,6 +1578,11 @@ func sentInTransaction(tx *tlb.Transaction, treasuryAddress *address.Address, ro
 	if err != nil {
 		return nil, fmt.Errorf("reading wallet transaction messages: %w", err)
 	}
+	return sentInMessages(msgs, treasuryAddress, roundSince, extract), nil
+}
+
+func sentInMessages(msgs []tlb.Message, treasuryAddress *address.Address, roundSince uint32,
+	extract func(*cell.Cell, uint32) (*big.Int, bool)) []*big.Int {
 	var out []*big.Int
 	for _, m := range msgs {
 		if m.MsgType != tlb.MsgTypeInternal {
@@ -1285,11 +1593,11 @@ func sentInTransaction(tx *tlb.Transaction, treasuryAddress *address.Address, ro
 			string(im.DstAddr.Data()) != string(treasuryAddress.Data()) {
 			continue
 		}
-		if p, ok := requestLoanMinPayment(im.Body, roundSince); ok {
+		if p, ok := extract(im.Body, roundSince); ok {
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // recountAnswers is the number of answers already sent this round, and false when the recount failed.

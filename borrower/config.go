@@ -1,9 +1,11 @@
 package borrower
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
+	"regexp"
 
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
@@ -31,6 +33,15 @@ type Borrow struct {
 	// MaxSeatFee is the most seat fee, in GRAM, this borrower agrees to pay per loan. Above it, nothing is
 	// sent. Empty or "0" means no seat fee is accepted, so the operator opts in before paying one.
 	MaxSeatFee string `yaml:"max_seat_fee"`
+
+	// The seat fee auction (treasury code with 35 get_treasury_state values). Rates are GRAM per 1,000,000
+	// GRAM lent, written as decimal text with at most three decimals. All are text so that a rate is
+	// parsed exactly and never passes through a float.
+	SeatRate         string `yaml:"seat_rate"`
+	MaxSeatRate      string `yaml:"max_seat_rate"`
+	MaxPoolFloorRate string `yaml:"max_pool_floor_rate"`
+	AnswerStep       string `yaml:"answer_step"`
+	TopupHeadroom    string `yaml:"topup_headroom"`
 
 	// Answering outbids under the treasury's soft close. All off by default.
 	Respond       bool
@@ -88,6 +99,8 @@ type Answering struct {
 func LoadAnswering(config Borrow, minPayment *big.Int) (Answering, error) {
 	a := Answering{Respond: config.Respond, MaxMinPayment: new(big.Int).Set(minPayment),
 		MaxResponses: defaultMaxResponses}
+	// An empty min_payment is allowed since the seat fee auction, where it is not used; the ceiling is
+	// then checked against nothing.
 	if config.MaxMinPayment != "" {
 		c, err := tlb.FromTON(config.MaxMinPayment)
 		if err != nil {
@@ -95,7 +108,7 @@ func LoadAnswering(config Borrow, minPayment *big.Int) (Answering, error) {
 		}
 		a.MaxMinPayment = c.Nano()
 	}
-	if a.MaxMinPayment.Cmp(minPayment) < 0 {
+	if config.MinPayment != "" && a.MaxMinPayment.Cmp(minPayment) < 0 {
 		return a, fmt.Errorf("max_min_payment %v is below min_payment %v", a.MaxMinPayment, minPayment)
 	}
 	if config.MaxResponses != nil {
@@ -114,6 +127,114 @@ func LoadAnswering(config Borrow, minPayment *big.Int) (Answering, error) {
 	return a, nil
 }
 
+// defaultMaxPoolFloorRate is the starting pool floor rate, 585,938 nanoGRAM per GRAM, rounded up to a
+// whole GRAM per million lent. A governor raise above it stops the bids until the operator agrees.
+const defaultMaxPoolFloorRate = "586"
+
+// rateText is the only shape a rate may have: digits, and at most three decimals after a point. No sign,
+// no exponent, no bare point.
+var rateText = regexp.MustCompile(`^[0-9]+(\.[0-9]{1,3})?$`)
+
+// ParseRate reads a rate written in GRAM per 1,000,000 GRAM lent and returns it in nanoGRAM per GRAM
+// lent, which is the rate times 1000, exactly. It is parsed from the text, never as a float and never
+// with tonutils' FromDecimal, which truncates and accepts a minus.
+func ParseRate(text string) (*big.Int, error) {
+	if !rateText.MatchString(text) {
+		return nil, fmt.Errorf("%q is not a rate: digits with at most three decimals, no sign", text)
+	}
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("%q is not a rate", text)
+	}
+	r.Mul(r, big.NewRat(1000, 1))
+	if !r.IsInt() {
+		return nil, fmt.Errorf("%q is not a rate", text)
+	}
+	return new(big.Int).Set(r.Num()), nil
+}
+
+// SeatConfig is the seat fee auction part of a config, resolved. Rates are nanoGRAM per GRAM lent.
+type SeatConfig struct {
+	// Min is seat_rate: min, the default: bid the treasury's minimum rate.
+	Min bool
+	// Rate is a fixed seat_rate, used when Min is false; the treasury's minimum lifts it when higher.
+	Rate *big.Int
+	// MaxRate is max_seat_rate, nil while it is not set. Nothing is sent until it is.
+	MaxRate *big.Int
+	// MaxPoolRate is max_pool_floor_rate.
+	MaxPoolRate *big.Int
+	// Step is answer_step, the first step of an answer; each later answer in a round doubles it.
+	Step *big.Int
+	// Headroom is topup_headroom, extra collateral that buys top-up, in nanoGRAM.
+	Headroom *big.Int
+}
+
+func loadRate(key, text string) (*big.Int, error) {
+	r, err := ParseRate(text)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %v: %w", key, err)
+	}
+	return r, nil
+}
+
+// LoadSeatConfig resolves and validates the seat fee auction keys. It is used only against a treasury
+// in seat mode: a config of the old kind loads and behaves as before without it.
+func LoadSeatConfig(config Borrow) (SeatConfig, error) {
+	c := SeatConfig{Min: true, Headroom: new(big.Int)}
+	var err error
+	if config.SeatRate != "" && config.SeatRate != "min" {
+		c.Min = false
+		if c.Rate, err = loadRate("seat_rate", config.SeatRate); err != nil {
+			return c, err
+		}
+		if c.Rate.Cmp(rateCapPerGram) >= 0 {
+			return c, errors.New("seat_rate must be below 3906.25 GRAM per 1,000,000 lent, the treasury's rate cap")
+		}
+	}
+	if config.MaxSeatRate != "" {
+		if c.MaxRate, err = loadRate("max_seat_rate", config.MaxSeatRate); err != nil {
+			return c, err
+		}
+		if c.MaxRate.Cmp(rateCapPerGram) >= 0 {
+			return c, errors.New("max_seat_rate must be below 3906.25 GRAM per 1,000,000 lent, the treasury's rate cap")
+		}
+		if !c.Min && c.Rate.Cmp(c.MaxRate) > 0 {
+			return c, fmt.Errorf("seat_rate %v is above max_seat_rate %v", config.SeatRate, config.MaxSeatRate)
+		}
+	}
+	pool := config.MaxPoolFloorRate
+	if pool == "" {
+		pool = defaultMaxPoolFloorRate
+	}
+	if c.MaxPoolRate, err = loadRate("max_pool_floor_rate", pool); err != nil {
+		return c, err
+	}
+	step := config.AnswerStep
+	if step == "" {
+		step = "1"
+	}
+	if c.Step, err = loadRate("answer_step", step); err != nil {
+		return c, err
+	}
+	if config.TopupHeadroom != "" {
+		h, err := tlb.FromTON(config.TopupHeadroom)
+		if err != nil || h.Nano().Sign() < 0 {
+			return c, fmt.Errorf("invalid topup_headroom %q", config.TopupHeadroom)
+		}
+		c.Headroom = h.Nano()
+	}
+	return c, nil
+}
+
+// answeringConfig is the config LoadAnswering reads. In seat mode min_payment and max_min_payment are
+// ignored, so a stale pair that disagrees must not stop the borrower.
+func answeringConfig(b Borrow, seat bool) Borrow {
+	if seat {
+		b.MinPayment, b.MaxMinPayment = "", ""
+	}
+	return b
+}
+
 // fee::min_burn in contracts/imports/constants.fc: the smallest burn a borrower fee can produce, so
 // that every accepted loan burns something even when the borrower contracted for no reward. The
 // treasury requires collateral to cover it, and it is not exposed by any getter, so it is mirrored
@@ -123,6 +244,7 @@ var minBurn = big.NewInt(1000000000) // 1 GRAM
 var ConfigElection int32 = 15
 var ConfigStake int32 = 17
 var ConfigCurrentValidators int32 = 34
+var ConfigPunishment int32 = 40
 
 func GetElectionConfig(c *cell.Cell) (uint32, uint32, uint32, uint32) {
 	// _ validators_elected_for:uint32 elections_start_before:uint32

@@ -101,7 +101,7 @@ func TestLoadAnswering(t *testing.T) {
 	if err != nil || a.Respond || a.MaxMinPayment.Cmp(min) != 0 || a.MaxResponses != 10 {
 		t.Errorf("defaults: %+v %v", a, err)
 	}
-	if _, err := LoadAnswering(Borrow{MaxMinPayment: "649"}, min); err == nil {
+	if _, err := LoadAnswering(Borrow{MinPayment: "650", MaxMinPayment: "649"}, min); err == nil {
 		t.Error("max_min_payment below min_payment was accepted")
 	}
 	neg := -1

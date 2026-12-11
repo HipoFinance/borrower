@@ -18,13 +18,14 @@ borrow:
     # says what to raise.
     loan: "0" # GRAM amount
 
-    # What you promise the pool for this loan, as an amount for `loan`. It is best read as a RATE: the
+    # Before the seat fee auction only: what you promise the pool for this loan, as an amount for `loan`. It is best read as a RATE: the
     # treasury ranks bids on min_payment / loan, and since its accrual-pricing release (2026-09-26) it
     # scales min_payment when it adds leftover to your loan, so you pay the same rate on everything it
     # lends you. The pool receives the larger of this and its contractual share of the reward, so a
     # min_payment below that share costs you nothing extra and only sets your rank. See "Pricing a bid"
     # in the README. The treasury refuses a bid below its min_efficiency (620 when it was set on
     # 2026-09-29), which 0 is; the borrower reads the floor and says the smallest min_payment that clears it.
+    # Ignored once the treasury runs the seat fee auction, where it may be left empty.
     min_payment: "0" # GRAM amount
 
     # The most your loan may stake in total: loan + whatever leftover the treasury adds to it +
@@ -37,6 +38,34 @@ borrow:
     # the cap. See "Capping your stake" in the README.
     max_stake: "0" # GRAM amount, 0 for no cap
 
+    # Seat fee auction (the treasury with 35 get_treasury_state values), described in the README under
+    # "The seat fee auction". Rates are GRAM per 1,000,000 GRAM lent: decimal text with at most three
+    # decimals, no sign, no exponent, below 3906.25.
+    #
+    # The rate to bid: "min" bids the treasury's minimum rate. A number bids that rate, or the minimum
+    # when the treasury raises it above the number, while max_seat_rate covers it.
+    # seat_rate: min # min | a rate
+
+    # The most seat fee per 1,000,000 GRAM lent you agree to pay. No default: nothing is sent until it
+    # is set, and no bid or answer is ever above it.
+    # max_seat_rate: "60" # a rate
+
+    # The most pool floor per 1,000,000 GRAM lent you agree to pay. While the treasury's rate is above
+    # it, nothing is sent. The default is the starting rate rounded up; a raise by the governor pauses
+    # your bids until you raise this.
+    # max_pool_floor_rate: "586" # a rate
+
+    # The first step of an answer, in the same unit. Each later answer in a round doubles it.
+    # answer_step: "1" # a rate
+
+    # Extra collateral that buys top-up, which pays the seat fee and the pool floor as well. Default 0.
+    # topup_headroom: "0" # GRAM amount
+
+    # Meaning depends on the treasury. Before the seat fee auction: the most flat seat fee you agree to
+    # pay per loan. In the seat fee auction: the most seat fee per loan including top-up, checked while
+    # stake, topup_headroom or collateral already posted could buy top-up. Keep it in your config
+    # either way, since a rollback of the treasury brings the flat fee back.
+    #
     # The most seat fee you agree to pay per loan. The treasury's governor sets the seat fee (index 31 of
     # get_treasury_state, 0 until set); each loan pays it out of what it would get back, an unelected one
     # included. While the treasury's fee is above this, nothing is sent and the log says why. Unset or 0
@@ -52,12 +81,13 @@ borrow:
     # maximum is clamped down to it.
     max_factor_ratio: 0 # 0 | >= 1.0
 
+    # (In the seat fee auction the ceiling is max_seat_rate.)
     # Answer outbids under the treasury's soft close (see "The soft close and answering outbids" in the
     # README). When another request ranks above yours, the borrower replaces yours with one just above
     # it, up to max_min_payment, and costs another request fee each time.
     respond: no # yes | no
 
-    # The most min_payment the borrower will raise to, as an amount for `loan`. It caps what is promised,
+    # Before the seat fee auction only: the most min_payment the borrower will raise to, as an amount for `loan`. It caps what is promised,
     # not what is paid: the treasury scales min_payment by (loan + added) / loan. Set it no higher than
     # the price you would pay in any round. Default: min_payment, so nothing is ever raised.
     # max_min_payment: "0" # GRAM amount, at least min_payment

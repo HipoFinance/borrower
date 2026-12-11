@@ -2,6 +2,40 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
+## Unreleased: v3.0.0, the treasury's seat fee auction
+
+The treasury's next release ranks bids by the seat fee per GRAM lent and refuses the old
+`request_loan` (exit code 107). Every bid of an earlier version bounces from then on. The spec is
+`specs/seat-fee-auction.md`. Tag it right after the treasury upgrade.
+
+- **One binary, both treasuries.** The mode is chosen on every pass from the length of
+  `get_treasury_state`: 35 or more values is seat mode, 31 to 34 is exactly v2.5.0 with no new
+  refusals, fewer is no bid. Round memory resets when the mode changes, so a bid refunded at the upgrade
+  is not counted as a refused send or an answer.
+- **No way back inside a process.** Once the upgraded treasury has been read, a shorter reply (a lagging
+  liteserver) holds the bid with an alert line instead of sending the old message or forgetting a send
+  that is not yet visible. Restart the borrower after a treasury rollback. The send record keeps its
+  guard across a mode change.
+- **The new bid.** `request_loan_v2` carries the seat fee instead of `min_payment`. The pool's floor
+  is the treasury's. The default bids the treasury's minimum rate; the fee is rounded up.
+- **Consent, since the bid no longer states what the pool is paid.** `max_seat_rate` has no default,
+  so nothing is sent until it is set. `max_pool_floor_rate` defaults to 586 per 1,000,000, so a raise of
+  the pool floor pauses the bids until the operator agrees. `max_seat_fee` bounds the seat fee including
+  top-up whenever own stake, `topup_headroom` or collateral already posted could buy top-up.
+- **Collateral** comes from a closed form with the fines of config 40 (absent on mainnet: 101 GRAM and 0), checked once against
+  `get_max_punishment`. `topup_headroom` is new and defaults to 0.
+- **Answers** step by `answer_step` and the step doubles with each answer in a round (the count is
+  capped at 12 in the formula), so the borrower with the higher cap ends on top. The restart recount reads
+  `request_loan_v2` bodies.
+- **Rates** are written in GRAM per 1,000,000 lent and parsed exactly from decimal text.
+- **Safety of the round messages.** `Process()` reads only index 7 of `get_treasury_state`, so a change
+  in any other value cannot stop `participate_in_election`, `vset_changed` or `finish_participation`.
+- **Config:** `min_payment` may be empty, and is ignored in seat mode. New keys: `seat_rate`,
+  `max_seat_rate`, `max_pool_floor_rate`, `answer_step`, `topup_headroom`.
+- **Declined or left open:** shrinking after the close, sizing headroom automatically up to
+  `max_stake`, and decoding the treasury's exit codes. A dry run against a live pre-upgrade host was not
+  run here.
+
 ## v2.5.0 (2026-12-04) — The treasury's seat fee
 
 The treasury's next release lets the governor charge each staked loan a flat seat fee (0 at first).

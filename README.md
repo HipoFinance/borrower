@@ -26,18 +26,42 @@ price a request instead of guessing. The authoritative source is `decide_loan_re
 `recover_stake_result` in [the contract](https://github.com/HipoFinance/contract), and its
 [integration guide](https://github.com/HipoFinance/contract/blob/main/docs/integration.md).
 
+#### Update to v3.0.0
+
+The treasury's next release changes the loan auction. Bids rank by the seat fee per GRAM lent, and the
+old `request_loan` message is refused (exit code 107) and bounced. Earlier versions send only that
+message, so from the upgrade on every bid they make bounces: the collateral comes back, but the round
+is lost.
+
+v3.0.0 bids under both the current and the upgraded treasury, so updating at any time works. It reads
+the treasury on every pass and picks the rules from what it sees. Against today's treasury it sends
+exactly what v2.5.0 sends. Against the upgraded one it sends the new message. Once it has read the
+upgraded treasury it never goes back to the old rules in the same process: a shorter reply is treated
+as a failed read (a lagging liteserver), and the log says so. If the treasury itself is rolled back,
+restart the borrower. Going back to v2.5.0 yourself works only while the treasury still has 33 values.
+
+After the upgrade the borrower sends nothing until you set `borrow.max_seat_rate`, the most seat fee
+you agree to pay per 1,000,000 GRAM lent. See *The seat fee auction* below.
+
 #### What you bid
 
-A request carries three numbers you choose:
+Against a treasury before the seat fee auction, a request carries three numbers you choose:
 
 - **`loan`**: how much GRAM you want to borrow. Together with your own `stake` it must reach the
   network's `min_stake` (config 17), though in practice the smallest stake the elector actually
   elects is much higher than that, and a stake below it earns nothing.
-- **`min_payment`**: what you promise the pool for the loan. It is best read as a **rate**: see
+- **`min_payment`**: what you promise the pool for the loan. It is best read as a rate: see
   *Pricing a bid* below.
-- **`max_stake`**: the most your loan will stake in total -- `loan`, plus whatever leftover the
-  treasury adds to it, plus your collateral (your own `stake` included) -- or 0 for no cap. See
+- **`max_stake`**: the most your loan will stake in total: `loan`, plus whatever leftover the
+  treasury adds to it, plus your collateral (your own `stake` included), or 0 for no cap. See
   *Capping your stake* below.
+
+Against the upgraded treasury, `min_payment` is gone from the bid. A request carries `loan`, the
+**seat fee** you offer Hipo for it, and `max_stake`. The pool's part is a floor the treasury sets for
+every loan, so validators compete on the seat fee alone. In `borrower.yaml` you do not write the fee
+itself but a rate, in GRAM per 1,000,000 GRAM lent, and the borrower works out the fee for your loan.
+By default it bids exactly the treasury's minimum rate. `min_payment` and `max_min_payment` are
+ignored there, and `min_payment` may be left empty.
 
 The **reward share** is not part of the bid. The treasury sets one value for every loan
 (`reward_share`, out of 65535, index 26 of `get_treasury_state`), and a request that tries to name
@@ -47,21 +71,28 @@ treasury from 21 September 2026 or later, when the share became the protocol's.
 
 #### How requests are ranked and accepted
 
-1. Requests are ranked on **efficiency**, `min_payment / loan`, with both rounded down first:
-   `min_payment` to units of about 1.07 GRAM and `loan` to units of about 1,100 GRAM. On a tie the
-   smaller loan goes first. The borrower logs your bid's efficiency when it sends a request.
-2. The treasury serves requests in that order. **A request that does not fit in what is left is
-   skipped, and the next one is tried**, so a lower-ranked request still wins if it fits. Rank only
-   decides the order of service.
-3. Whatever is left after the accepted requests is added to them (the *accrued* amount), each at its
-   own rate. While no `max_stake` binds, the shares are proportional to `loan`. A loan that reaches its
-   cap takes no more, and what it cannot take goes to the accepted loans with room, so the pool stays
-   fully lent unless every accepted loan is at its cap.
+At the upgraded treasury, requests are ranked on the **seat fee rate**, `seat_fee / loan`, highest
+first. The rate is compared as `floor(seat_fee × 2^48 / loan)`, so two rates closer than 2^-48 per
+nanoGRAM tie. On a tie the smaller loan goes first (the loan rounded down to units of about 1,100
+GRAM), and in the same bucket the lower address. A rate of 1/256 per GRAM or more is refused.
+
+Before the upgrade, requests are ranked on **efficiency**, `min_payment / loan`, with both rounded
+down first: `min_payment` to units of about 1.07 GRAM and `loan` to units of about 1,100 GRAM. On a
+tie the smaller loan goes first. The borrower logs your bid's efficiency when it sends a request.
+
+In both, the treasury serves requests in that order. **A request that does not fit in what is left
+is skipped, and the next one is tried**, so a lower-ranked request still wins if it fits. Rank only
+decides the order of service. Whatever is left after the accepted requests is added to them (the
+*accrued* amount, or top-up), each at its own rate. While no `max_stake` binds, the shares are
+proportional to `loan`. A loan that reaches its cap, or the room its collateral covers, takes no
+more, and what it cannot take goes to the accepted loans with room, so the pool stays fully lent
+unless every accepted loan is at its limit.
 
 #### The auction floors
 
 Since the treasury's auction-floors release (deployed on 29 September 2026), `request_loan` enforces
-three governor-set floors. They are the last three values of `get_treasury_state` (indices 28-30),
+three governor-set floors. At the upgraded treasury, `min_efficiency` reads 0, because the bid no
+longer carries `min_payment`; the other two stay, and two new values replace it. They are the last three values of `get_treasury_state` (indices 28-30),
 and each is 0 when off:
 
 - **`min_efficiency`**: a bid whose efficiency is below it is refused and its collateral bounced.
@@ -77,6 +108,13 @@ the floor, and the borrower logs that it was raised. That way the request the tr
 matches the one the borrower sent, and is not replaced for another request fee on every check. The
 sample `borrower.yaml`'s zero defaults, with `min_payment` 0 and a `loan` of the network's
 `min_stake`, clear none of the floors, so set both.
+
+At the upgraded treasury the last two values of `get_treasury_state` (indices 33 and 34) are the
+**minimum seat rate** (50 GRAM per 1,000,000 lent when it started) and the **pool floor rate** (about
+586 per 1,000,000 when it started). A bid below the minimum is refused (exit code 114). Every loan owes
+the pool its floor, `ceil(pool_floor_rate × loan / 10^9)`, and the governor may change both rates in
+the fee-change window. The borrower bids at least the minimum, and it refuses to send while the pool
+floor rate is above `max_pool_floor_rate` (see *The seat fee auction*).
 
 Requests are public the moment they land. Replacing a request costs another request fee and keeps
 your collateral: the borrower sends only the fee and whatever the posted collateral falls short of.
@@ -113,7 +151,8 @@ reads made it too late. A request that lands too late is refused and its value b
 lost.
 
 By default the borrower still sends its configured bid once and checks it stands, now before the new
-close. To compete, set `respond: yes` and `max_min_payment`, the most you are willing to promise:
+close. To compete, set `respond: yes` and `max_min_payment`, the most you are willing to promise (at
+the upgraded treasury, `max_seat_rate`, and see *The seat fee auction* for how its answers step):
 
 - Every 60 seconds (every 15 seconds in the last 15 minutes before E, and after E until D, because a
   last-second request may have moved E) it reads the round. When another
@@ -135,7 +174,7 @@ Set `max_min_payment` no higher than the price you would pay in any round. A riv
 it with a request the pool will never lend (a loan larger than the pool is refused when the treasury
 decides), and that costs the rival one request fee.
 
-#### The seat fee
+#### The seat fee before the auction
 
 **Update to v2.5.0 before the treasury's seat fee is raised above 0.** The treasury's seat fee
 release lets the governor charge every loan a flat seat fee (0 at first). Once it is above 0, the
@@ -146,6 +185,44 @@ v2.5.0 works with the treasury before and after the release, at a fee of 0 and a
 update now. Then set `borrow.max_seat_fee` in `borrower.yaml` to the most seat fee you agree to pay
 per loan: while the treasury's fee is above it (and it is 0 unless you set it), v2.5.0 sends nothing
 and says why in the log, so a fee is never paid without your consent.
+
+#### The seat fee auction
+
+At the upgraded treasury you bid a rate, and three settings in `borrow` say how much you agree to pay.
+Rates are written in GRAM per 1,000,000 GRAM lent, as decimal text with at most three decimals (`50`,
+`75.5`, `0.001`), and read exactly. A sign, an exponent or a fourth decimal is refused when the config
+loads. A rate of 3,906.25 or more is refused too, because the treasury refuses it.
+
+- **`seat_rate`**: `min` (the default) bids the treasury's minimum rate. A number bids that rate. If
+  the treasury raises its minimum above a fixed rate, the borrower bids the minimum while it is within
+  `max_seat_rate`, and logs that it did.
+- **`max_seat_rate`**: the most seat fee per 1,000,000 GRAM lent. There is no default: until it is set,
+  nothing is sent, even when the treasury's minimum is 0. A bid or an answer is never above it.
+- **`max_pool_floor_rate`**: the most pool floor per 1,000,000 GRAM lent. It defaults to 586, the
+  starting rate rounded up. While the treasury's rate is above it, nothing is sent and the log names the
+  rate and this setting.
+- **`max_seat_fee`**: in this mode, the most seat fee per loan including top-up (see below). It is
+  checked only when own stake, `topup_headroom` or extra collateral already posted could buy top-up.
+
+The default for `max_pool_floor_rate` is a trade-off. A raise of the pool floor is a price change you
+never agreed to, so the borrower pauses until you opt in. The cost of pausing is that capital left
+unlent earns stakers nothing for the round, and the default limits the governor's use of the floor as a
+lever. Set a higher value if you would rather keep bidding through a raise. A raise should be announced
+ahead of the fee-change window so operators can decide.
+
+Answering outbids works as before, with the rate in place of `min_payment`, up to `max_seat_rate`. The
+first answer steps up by `answer_step` (1 GRAM per 1,000,000 lent by default), and each later answer in
+the round doubles the step, so two borrowers cannot use up their ten answers on small steps, and the
+one willing to pay more ends on top. The count survives a restart: it is rebuilt from the
+`request_loan_v2` messages in the wallet's transactions.
+
+A rival can push your answers up by the doubling step and then withdraw its own bid. Your answer never
+lowers, so you may end up paying the higher fee. `max_seat_rate` is the bound: set it to what you would
+pay in any round. A lowered `max_seat_rate` re-sends the standing request at the new cap before the
+close, even if `max_seat_fee` is unset, because that only reduces what the request can pay.
+
+The round messages (`participate_in_election`, `vset_changed`, `finish_participation`) read only the
+list of rounds from the treasury, so nothing in the new values can stop them.
 
 #### Pricing a bid
 
@@ -179,7 +256,22 @@ burner).
   to the cost of a round without changing your rank. Price it in: a bid is worth it only if the reward
   you keep, less the fee, beats what you would earn without the loan.
 
-A worked example with the figures of September 2026: a stake earned about **660 GRAM per 1,000,000
+At the upgraded treasury, price the seat rate against what the validator seat is worth to you. The
+seat fee is paid on every GRAM lent, top-up included, whether or not the loan is elected, and the pool
+floor is paid on it as well. Nothing else is promised: there is no `min_payment`. Pay no more per
+1,000,000 GRAM than the reward you keep from them, less the pool floor, and set `max_seat_rate` there.
+
+A worked example at the starting rates (seat fee 50 per 1,000,000, pool floor 585.938, burn floor 1
+GRAM, punishment 101 GRAM), for a loan of 1,000,000 GRAM and `stake: 0`: the seat fee is 50 GRAM and
+the pool floor about 585.9 GRAM. The collateral is about 738 GRAM. The 10% slack on the request fee
+buys about 114 GRAM of top-up. With `stake: 1000` and `topup_headroom: 0` the collateral is about
+1,738 GRAM, which lets the loan take up to about 1,572,590 GRAM of top-up, and then the seat fee grows
+to about 128.6 GRAM. Own stake is therefore not free: each extra GRAM of collateral buys about 1,570
+GRAM of top-up, and the seat fee and the pool floor are paid on it. Collateral already posted for the
+round counts the same way after `stake` is set back to 0.
+
+The rest of this section is about a treasury before the auction. A worked example with the figures of
+September 2026: a stake earned about **660 GRAM per 1,000,000
 staked** per round, and `reward_share` was 1799, so the pool's contractual share was 97.25% of the
 reward and the borrower's 2.75%, of which the borrower fee (50%) burned half. On a 1,000,000 GRAM
 loan that is a reward of about 660, of which the pool's share is about 642 and the borrower keeps
@@ -200,6 +292,11 @@ accepted loans with room. A non-zero cap below the treasury's `stake_cap_floor` 
 while `min_payment` is charged on it. With a cap you can price `min_payment` on the loan you
 request again. 0 means no cap. The seat fee is part of the collateral, so it counts toward the cap.
 
+At the upgraded treasury the cap also limits top-up: the treasury adds no more than `max_stake` less
+`loan` less your collateral. A non-zero cap is raised to `stake_cap_floor` (2,500,000 GRAM when it
+was set), so the cap cannot hold the total below that. `topup_headroom` does not size itself to reach
+`max_stake`; set it yourself if you want it.
+
 The treasury refuses a `max_stake` below `loan` + collateral, where the collateral includes whatever
 part of the request fee it does not charge, so the borrower checks the cap against `loan` +
 collateral + the request fee before it sends, and says so instead. A changed `max_stake` counts as a
@@ -211,6 +308,24 @@ the treasury bounces their requests (the collateral comes back) until you update
 on the treasury's code hash across the upgrade; from v2.2.0 the field is always sent.
 
 #### Collateral, and a loan that is not elected
+
+At the upgraded treasury the collateral must cover the pool floor, the burn floor (1 GRAM while the
+borrower fee is above 0), the seat fee and the maximum punishment of loan plus collateral (exit code
+102 otherwise). The borrower sizes it as the smallest collateral that covers those plus your own
+`stake` and `topup_headroom`, using the punishment fines of network config 40, and then checks the
+result against `get_max_punishment` once. If that read is higher, nothing is sent. Collateral beyond the
+minimum, own stake included, lets the loan take a top-up up to `max_stake`, and the seat fee and the
+pool floor grow with the top-up. With a flat punishment, collateral covers a total lent of about
+`(collateral - burn - punishment) × loan / (pool floor + seat fee)`.
+
+`topup_headroom` is extra collateral you add on purpose to buy top-up. It defaults to 0, so a bid at the
+minimum collateral gets almost no top-up (about 114 GRAM from the fee slack at the starting rates), and
+its share of the leftover goes to the other winners. Nothing costs you that you did not choose. Before
+the borrower sends, it logs the most top-up your collateral can take (A_max) and the most seat fee that
+top-up would pay (F'_max). While `stake` plus `topup_headroom` is above 0, or the collateral already
+posted is more than the bid needs, nothing is sent unless F'_max is within `max_seat_fee`.
+
+Before the upgrade, the rest of this section applies.
 
 With the request you send collateral of at least `min_payment` + the maximum punishment for your
 stake (currently 101 GRAM) + 1 GRAM for the burn floor, plus the seat fee (0 on a treasury before the seat fee release), plus the request fee. The borrower

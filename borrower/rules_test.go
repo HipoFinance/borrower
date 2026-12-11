@@ -46,7 +46,7 @@ func TestNewRulesAreNeverLeftInThisProcess(t *testing.T) {
 		}
 	}
 	// Another round of the same process is still on new rules; a restart forgets and learns again.
-	stateFor(5)
+	stateFor(5, ModeMinPayment)
 	if nr, err := resolveRules(ton.ContractExecError{Code: 11}); nr || err == nil {
 		t.Error("a new round fell back to old rules")
 	}
