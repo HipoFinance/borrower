@@ -28,13 +28,13 @@ price a request instead of guessing. The authoritative source is `decide_loan_re
 
 #### Update to v3.0.0
 
-The treasury's next release changes the loan auction. Bids rank by the seat fee per GRAM lent, and the
+The treasury's upgrade of 2026-12-11 changed the loan auction. Bids rank by the seat fee per GRAM lent, and the
 old `request_loan` message is refused (exit code 107) and bounced. Earlier versions send only that
-message, so from the upgrade on every bid they make bounces: the collateral comes back, but the round
+message, so every bid they make now bounces: the collateral comes back, but the round
 is lost.
 
-v3.0.0 bids under both the current and the upgraded treasury, so updating at any time works. It reads
-the treasury on every pass and picks the rules from what it sees. Against today's treasury it sends
+v3.0.0 bids under both the old and the upgraded treasury. It reads
+the treasury on every pass and picks the rules from what it sees. Against the old treasury it sends
 exactly what v2.5.0 sends. Against the upgraded one it sends the new message. Once it has read the
 upgraded treasury it never goes back to the old rules in the same process: a shorter reply is treated
 as a failed read (a lagging liteserver), and the log says so. If the treasury itself is rolled back,

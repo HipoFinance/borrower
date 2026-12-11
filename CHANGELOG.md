@@ -2,11 +2,11 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
-## Unreleased: v3.0.0, the treasury's seat fee auction
+## v3.0.0 (2026-12-11) — The treasury's seat fee auction
 
-The treasury's next release ranks bids by the seat fee per GRAM lent and refuses the old
-`request_loan` (exit code 107). Every bid of an earlier version bounces from then on. The spec is
-`specs/seat-fee-auction.md`. Tag it right after the treasury upgrade.
+Since the treasury upgrade of 2026-12-11 19:38 UTC, bids rank by the seat fee per GRAM lent and the
+old `request_loan` is refused (exit code 107). Every bid of an earlier version bounces. The spec is
+`specs/seat-fee-auction.md`.
 
 - **One binary, both treasuries.** The mode is chosen on every pass from the length of
   `get_treasury_state`: 35 or more values is seat mode, 31 to 34 is exactly v2.5.0 with no new
