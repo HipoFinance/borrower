@@ -1,6 +1,6 @@
 # Bidding within the treasury's loan size limits (v3.1.0)
 
-**Status:** approved 2026-12-15 by the owner, with the recommended answer to every open question.
+**Status:** implemented 2026-12-15 (v3.1.0); approved 2026-12-15 by the owner, with the recommended answer to every open question.
 
 ## Problem
 
@@ -145,29 +145,29 @@ mode holds the send, as an unreadable treasury does today.
 
 ## Acceptance criteria
 
-- [ ] `TestLimitsModeByLength`: n = 35 and 38 behave as v3.0.0; n = 39 and 40 are limits mode.
-- [ ] Existing golden tests pass unchanged at 33 and 35 values.
-- [ ] `TestStakeCeiling`: T is 3,060,000 GRAM at L_min 680,000 and 3,150,000 at 700,000 with mainnet config 17; M
+- [x] `TestLimitsModeByLength`: n = 35 and 38 behave as v3.0.0; n = 39 and 40 are limits mode.
+- [x] Existing golden tests pass unchanged at 33 and 35 values.
+- [x] `TestStakeCeiling`: T is 3,060,000 GRAM at L_min 680,000 and 3,150,000 at 700,000 with mainnet config 17; M
       binds when φ is raised.
-- [ ] `TestMinLoanIsTheLoanAlone`: L_min 700,000, loan 699,999 with 2,000 of stake is not sent, and the message
+- [x] `TestMinLoanIsTheLoanAlone`: L_min 700,000, loan 699,999 with 2,000 of stake is not sent, and the message
       asks for 1 more GRAM of loan.
-- [ ] `TestCapStoredAsCeiling`: `max_stake` 2,600,000 with T 3,060,000 sends T; `max_stake` 0 sends 0. Standing
+- [x] `TestCapStoredAsCeiling`: `max_stake` 2,600,000 with T 3,060,000 sends T; `max_stake` 0 sends 0. Standing
       caps of 2,500,000 (stored before the upgrade with c = 2,000,000), 2,600,000 and 3,060,000 read unchanged
       at T = 3,060,000 and again at T = 3,150,000, and a cap stored at 3,150,000 with c = 2,600,000 after T falls
       to 3,060,000: nothing is re-sent, in `UnchangedSeat` and `settleSeat`. c raised above the stored cap, and
       c = 0 against a stored cap, are re-sent.
-- [ ] `TestCeilingRefusesOversizedStake`: loan 3,059,000 with 2,000 of stake at T 3,060,000 is not sent; a loan
+- [x] `TestCeilingRefusesOversizedStake`: loan 3,059,000 with 2,000 of stake at T 3,060,000 is not sent; a loan
       with L + collateral = T exactly is not sent (the slack would push it over); the message's suggested loan,
       applied, passes the check and the contract's `loan + stake_amount ≤ T`. T at L_min 700,000 does not wrap.
-- [ ] `TestFactorUnderNetwork`: `max_factor_ratio` 3.0 with φ 4.5 is not sent in limits mode; sent at 35 values.
-- [ ] `TestNoConsentOnTopUp`: limits mode, stake 1,000 GRAM, `max_seat_rate` 60, `max_seat_fee` unset, loan
+- [x] `TestFactorUnderNetwork`: `max_factor_ratio` 3.0 with φ 4.5 is not sent in limits mode; sent at 35 values.
+- [x] `TestNoConsentOnTopUp`: limits mode, stake 1,000 GRAM, `max_seat_rate` 60, `max_seat_fee` unset, loan
       700,000: sent. At 35 values the v3.0.0 hold stands.
-- [ ] `TestNoLoweringInLastWindow`: with the close extended to D, a lower loan or exact rate at D − 905 is held
+- [x] `TestNoLoweringInLastWindow`: with the close extended to D, a lower loan or exact rate at D − 905 is held
       (its message could land inside the window); at D − 1,000 it is sent with an expiry no later than D − 905; a
       raise at D − 600 is sent; with the close at its base value (D − 14,400, not extended), a lowering at
       D − 7,200 is held; a raised loan at a rate that rounds equal but is exactly lower (standing
       700,000.000000001 GRAM at 50/M, new 700,001 GRAM) is held.
-- [ ] `make test` passes.
+- [x] `make test` passes.
 
 ## Out of scope
 
