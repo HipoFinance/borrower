@@ -235,6 +235,15 @@ func TopUpRoom(loan, heldUpper, stakeLower, maxStake, pool, seatFee, minBurn, fl
 // SeatFeeWithTopUp is F'_max, floor(F x (L + A) / L): the seat fee the treasury charges once the loan
 // takes a top-up A. 0 when F is 0, and nil (no bound) when the top-up has no limit.
 func SeatFeeWithTopUp(seatFee, loan, topUp *big.Int) *big.Int {
+	return SeatFeeWithTopUpFor(false, seatFee, loan, topUp)
+}
+
+// SeatFeeWithTopUpFor is SeatFeeWithTopUp for a mode. With the loan size limits the treasury charges no seat
+// fee on the top-up, so a loan pays F whatever the top-up is, also when the top-up is unknown.
+func SeatFeeWithTopUpFor(limits bool, seatFee, loan, topUp *big.Int) *big.Int {
+	if limits {
+		return new(big.Int).Set(seatFee)
+	}
 	if seatFee.Sign() == 0 {
 		return new(big.Int)
 	}

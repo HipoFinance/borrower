@@ -2,6 +2,35 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
+## v3.1.0 (2026-12-15): The treasury's loan size limits
+
+The treasury's next release (contract `e216cc1`) refuses a loan under a minimum (index 29 of
+`get_treasury_state`, 39 values now), a stake over a ceiling, a signed factor under the network's, and
+any lowering of the loan or the seat fee in the last 15 minutes before `participate_since`. v3.0.0
+would re-send, bounce or miss rounds with some configs. The spec is `specs/treasury-bundle-2026-12.md`.
+
+- **Limits mode** is 39 values or more, inside seat mode. Against 35 values every message is v3.0.0's,
+  byte for byte. Once 39 values have been read, a shorter reply holds the bid with an alert, as for the seat
+  fee auction; restart the borrower after a rollback of the treasury.
+- **The minimum loan is on the loan alone.** The check no longer counts collateral, and the message
+  says how much more `borrow.loan` to set. Index 30 is not read.
+- **The stake ceiling** is min(minimum loan x config 17's `max_stake_factor`, config 17's `max_stake`),
+  in big integers. A loan plus the collateral and request fee over it is not sent. The message gives the
+  loan that fits, and with `respond: yes` says to leave room for answers.
+- **`max_stake` below the ceiling** is sent as the ceiling, as the treasury stores it. A standing request
+  counts as unchanged when the configured cap is no more than the stored one (and 0 only against 0), so
+  the upgrade, a new minimum or a change of the ceiling cost no request fee.
+- **A `max_factor_ratio` under the network's** is not sent; the message says to set 0.
+- **No consent check on the top-up** in limits mode: the treasury charges seat fee on the loan only.
+- **No lowering in the last window.** A send that lowers the loan, or the exact rate, against the standing
+  request or a send not yet in the view is held from `participate_since` - 900 s on, through the same
+  expiry rule as the close. A raise is not held.
+- **Config:** no new keys. Comments for `loan` and `max_stake` and the README (floors, seat fee
+  auction, what `max_stake` does now) are updated.
+- **Declined or left open:** modelling the tail fill in the borrower's view of the book. fleet-borrower,
+  gauge, poker and the sdk are separate. The last-send comparison of the lowering rule cannot trigger
+  today: the pass already waits while the view precedes the send.
+
 ## v3.0.0 (2026-12-11) — The treasury's seat fee auction
 
 Since the treasury upgrade of 2026-12-11 19:38 UTC, bids rank by the seat fee per GRAM lent and the

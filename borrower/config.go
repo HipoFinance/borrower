@@ -272,6 +272,15 @@ func GetMaxStakeFactor(c *cell.Cell) uint32 {
 	return uint32(s.MustLoadUInt(32))
 }
 
+// GetMaxStake reads the second field of the same cell: config 17's max_stake, the most the network lets one
+// validator stake, in nanoGRAM. It is the M of the treasury's stake ceiling.
+func GetMaxStake(c *cell.Cell) *big.Int {
+	// _ min_stake:Grams max_stake:Grams min_total_stake:Grams max_stake_factor:uint32 = ConfigParam 17;
+	s := c.MustBeginParse()
+	s.MustLoadBigCoins() // min_stake
+	return s.MustLoadBigCoins()
+}
+
 // FactorRatio renders a max_factor as the ratio an operator writes in the config.
 func FactorRatio(factor uint32) float32 {
 	return float32(factor) / 65536

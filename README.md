@@ -43,6 +43,34 @@ restart the borrower. Going back to v2.5.0 yourself works only while the treasur
 After the upgrade the borrower sends nothing until you set `borrow.max_seat_rate`, the most seat fee
 you agree to pay per 1,000,000 GRAM lent. See *The seat fee auction* below.
 
+#### Update to v3.1.0
+
+The treasury's next release sets a minimum for the loan and a ceiling for the stake. The borrower reads
+both on every pass and checks every bid before it sends. With 39 values from `get_treasury_state` it:
+
+- Refuses a loan under the minimum, counted on the loan alone. The minimum is index 29, in whole GRAM
+  (680,000 at the upgrade, 700,000 after a second order of the governor). Collateral does not make up a
+  shortfall, and the log says how much more `loan` to set.
+- Refuses a stake, loan plus collateral (the request fee included), over the stake ceiling. The
+  ceiling is the smaller of the minimum times config 17's `max_stake_factor`, and config 17's `max_stake`
+  (3,060,000 GRAM at 680,000, 3,150,000 at 700,000). The log says how much `loan` to lower, and with
+  `respond: yes` to leave room for answers, since a raised seat fee needs more collateral.
+- Refuses a `max_factor_ratio` below the network's factor. Set it to 0.
+- Sends a non-zero `max_stake` below the ceiling as the ceiling, which is what the treasury stores, and
+  does not re-send a request that already stands when the ceiling moves.
+- Asks no consent to the top-up. The treasury no longer charges seat fee on it, so a loan pays at most
+  its seat fee, which `max_seat_rate` bounds. `max_seat_fee` is not checked against it.
+- Does not send a request that lowers the loan or the seat fee per GRAM in the 15 minutes before
+  `participate_since`, where the treasury refuses it. This matters only when you edit `loan`,
+  `seat_rate` or `max_seat_rate` in that time.
+
+Against today's treasury (35 values) it sends what v3.0.0 sends. Once it has read 39 values it treats
+a shorter reply as a failed read, as it does for the seat fee auction. After a rollback of the treasury,
+restart it.
+
+If you do not update, three settings keep v3.0.0 clear of every refusal: `max_stake: "0"`,
+`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with loan plus stake under 3,060,000.
+
 #### What you bid
 
 Against a treasury before the seat fee auction, a request carries three numbers you choose:
@@ -100,6 +128,10 @@ and each is 0 when off:
   the same way.
 - **`stake_cap_floor`**: a non-zero `max_stake` below it, in whole GRAM, is not refused. It is raised
   to the floor and stored raised.
+
+Those are the floors up to 35 values. With 39 values (v3.1.0, see *Update to v3.1.0*), index 29 is the
+minimum loan, counted on the loan alone, and index 30 is retired and not read. The stake ceiling
+replaces the cap floor.
 
 The borrower reads them on every pass. If a bid would be refused, it does not send it. It says which
 floor, and what to set instead: the smallest `min_payment` that reaches `min_efficiency` for your
@@ -203,6 +235,7 @@ loads. A rate of 3,906.25 or more is refused too, because the treasury refuses i
   rate and this setting.
 - **`max_seat_fee`**: in this mode, the most seat fee per loan including top-up (see below). It is
   checked only when own stake, `topup_headroom` or extra collateral already posted could buy top-up.
+  With 39 values the top-up pays no seat fee and this check is skipped.
 
 The default for `max_pool_floor_rate` is a trade-off. A raise of the pool floor is a price change you
 never agreed to, so the borrower pauses until you opt in. The cost of pausing is that capital left
@@ -294,7 +327,10 @@ request again. 0 means no cap. The seat fee is part of the collateral, so it cou
 
 At the upgraded treasury the cap also limits top-up: the treasury adds no more than `max_stake` less
 `loan` less your collateral. A non-zero cap is raised to `stake_cap_floor` (2,500,000 GRAM when it
-was set), so the cap cannot hold the total below that. `topup_headroom` does not size itself to reach
+was set), so the cap cannot hold the total below that. With 39 values the stake ceiling does the same
+(3,060,000 GRAM or more): a non-zero cap below it is stored as the ceiling, so it binds only if the
+ceiling rises between your send and the round's decision, which uses the smaller of the stored cap and the
+ceiling of that day. The borrower sends the ceiling and does not re-send a standing request for it. `topup_headroom` does not size itself to reach
 `max_stake`; set it yourself if you want it.
 
 The treasury refuses a `max_stake` below `loan` + collateral, where the collateral includes whatever

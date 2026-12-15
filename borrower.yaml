@@ -15,7 +15,10 @@ borrow:
     # The minimum loan amount. When zero, network config of min_stake will be used. The treasury refuses
     # a request whose loan + collateral is below its min_request_stake (680,000 GRAM when it was set on
     # 2026-09-29), which the network's min_stake alone does not reach; the borrower reads the floor and
-    # says what to raise.
+    # says what to raise. Since the loan size limits release (get_treasury_state with 39 values) the
+    # minimum is for the loan alone: collateral does not make up a shortfall, and the log says how much
+    # more loan to set. The same release refuses a stake, loan plus collateral, over a stake ceiling
+    # (3,060,000 GRAM at a minimum of 680,000, 3,150,000 at 700,000); the borrower checks it too.
     loan: "0" # GRAM amount
 
     # Before the seat fee auction only: what you promise the pool for this loan, as an amount for `loan`. It is best read as a RATE: the
@@ -34,7 +37,10 @@ borrow:
     # stake) and you are never charged min_payment on stake that earns nothing. Must be 0 or at least
     # loan + collateral + the request fee. A non-zero cap below the treasury's stake_cap_floor
     # (2,500,000 GRAM when it was set on 2026-09-29) is raised to that floor, by the treasury and here
-    # alike. The treasury's seat fee, when it has one, is part of the collateral and counts toward
+    # alike. With the loan size limits release the stake ceiling takes the floor's place: a non-zero cap
+    # below it is stored as the ceiling, so it binds only if the ceiling rises between the send and the
+    # round's decision. The borrower sends the ceiling then, and does not re-send a request that already
+    # stands. The treasury's seat fee, when it has one, is part of the collateral and counts toward
     # the cap. See "Capping your stake" in the README.
     max_stake: "0" # GRAM amount, 0 for no cap
 
@@ -78,7 +84,8 @@ borrow:
     #
     # When zero, the network config of max_stake_factor is used, which is what you want unless you
     # are deliberately limiting how much validation your node takes on. A value above the network
-    # maximum is clamped down to it.
+    # maximum is clamped down to it. A value below it is refused by the treasury since the loan size
+    # limits release, and the borrower sends nothing until you set 0.
     max_factor_ratio: 0 # 0 | >= 1.0
 
     # (In the seat fee auction the ceiling is max_seat_rate.)

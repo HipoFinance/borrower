@@ -133,6 +133,14 @@ func (r Request) UnchangedSeat(loan, seatFee *big.Int, rewardShare uint16, maxSt
 		r.MaxStake.Cmp(maxStake) == 0
 }
 
+// UnchangedSeatLimits is UnchangedSeat against a treasury with the loan size limits: the cap is compared as
+// CapStands does, on the configured cap c and never the one raised to the ceiling, so a request stored with
+// the ceiling of its day stays when the ceiling moves.
+func (r Request) UnchangedSeatLimits(loan, seatFee *big.Int, rewardShare uint16, c *big.Int) bool {
+	return r.SeatFee.Cmp(seatFee) == 0 && r.RewardShare == rewardShare && r.LoanAmount.Cmp(loan) == 0 &&
+		CapStands(r.MaxStake, c)
+}
+
 // newStakeConfirmation is fee::new_stake_confirmation in the contract: request_loan refuses unless
 // the collateral plus the loan reaches min_stake plus this.
 var newStakeConfirmation = big.NewInt(1000000000) // 1 GRAM

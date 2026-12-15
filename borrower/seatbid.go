@@ -34,6 +34,9 @@ type SeatInputs struct {
 	MaxSeatFee *big.Int
 	Cfg        SeatConfig
 	Punishment PunishmentFunc
+	// Limits is true against a treasury with the loan size limits, where the top-up pays no seat fee and no
+	// consent to it is asked.
+	Limits bool
 }
 
 // SeatTerms are the parts of a seat bid that do not depend on the fee actually sent.
@@ -128,7 +131,11 @@ func SizeSeatBid(in SeatInputs, t SeatTerms, fee *big.Int) SeatBid {
 	}
 	held := new(big.Int).Add(lower, in.Slack)
 	b.TopUp = TopUpRoom(in.Loan, held, lower, in.MaxStake, t.Pool, fee, t.Burn, in.Flat, in.Prop)
-	b.FeeWithTopUp = SeatFeeWithTopUp(fee, in.Loan, b.TopUp)
+	b.FeeWithTopUp = SeatFeeWithTopUpFor(in.Limits, fee, in.Loan, b.TopUp)
+	if in.Limits {
+		// A loan pays at most its seat fee F, which max_seat_rate already bounds: nothing more to agree to.
+		return b
+	}
 
 	buys := new(big.Int).Add(in.Stake, in.Cfg.Headroom).Sign() > 0
 	posted := in.Posted.Cmp(new(big.Int).Add(s, in.Slack)) > 0
