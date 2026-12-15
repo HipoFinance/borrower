@@ -69,10 +69,11 @@ a shorter reply as a failed read, as it does for the seat fee auction. After a r
 restart it.
 
 If you do not update, three settings keep v3.0.0 clear of the new size refusals: `max_stake: "0"`,
-`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with loan plus all collateral under
-3,060,000. The collateral is your `stake` plus what the borrower adds for the pool floor, the seat fee and
-the fine, about 2,000 GRAM on a 3,000,000 GRAM loan, so keep the loan at least that far below. Also do
-not edit `loan`, `seat_rate` or `max_seat_rate` in the 15 minutes before `participate_since`.
+`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with `loan` plus `stake` at most
+3,055,000. The borrower adds collateral of its own for the pool floor, the seat fee and the fine, about
+2,050 GRAM near the ceiling at 50 GRAM per million, and more at a higher seat rate or after answers, so
+the 5,000 GRAM margin covers it with room. Also do not edit `loan`, `seat_rate` or `max_seat_rate` in the
+15 minutes before `participate_since`.
 
 #### What you bid
 

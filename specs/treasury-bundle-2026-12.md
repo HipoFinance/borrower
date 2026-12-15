@@ -52,9 +52,11 @@ sending, and says in the log which setting to change when a bid would be refused
 will store, so it no longer re-sends a request that already stands. Against today's treasury it behaves as
 v3.0.0, message for message.
 
-Users who do not update can avoid every problem with three settings: `max_stake: "0"`, `max_factor_ratio: 0`,
-and a `loan` of at least 700,000 GRAM with loan plus all collateral (stake plus about 2,000 GRAM the borrower
-adds at a 3M loan) under 3,060,000.
+Users who do not update can avoid the new size refusals with three settings: `max_stake: "0"`,
+`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with `loan` plus `stake` at most 3,055,000 (the
+borrower adds about 2,050 GRAM of its own collateral near the ceiling). They should also not edit `loan`,
+`seat_rate` or `max_seat_rate` in the last 15 minutes. The consent hold on the top-up (problem 6) stays until
+they update.
 
 Decisions needed: see Open questions.
 
