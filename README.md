@@ -68,8 +68,11 @@ Against today's treasury (35 values) it sends what v3.0.0 sends. Once it has rea
 a shorter reply as a failed read, as it does for the seat fee auction. After a rollback of the treasury,
 restart it.
 
-If you do not update, three settings keep v3.0.0 clear of every refusal: `max_stake: "0"`,
-`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with loan plus stake under 3,060,000.
+If you do not update, three settings keep v3.0.0 clear of the new size refusals: `max_stake: "0"`,
+`max_factor_ratio: 0`, and a `loan` of at least 700,000 GRAM with loan plus all collateral under
+3,060,000. The collateral is your `stake` plus what the borrower adds for the pool floor, the seat fee and
+the fine, about 2,000 GRAM on a 3,000,000 GRAM loan, so keep the loan at least that far below. Also do
+not edit `loan`, `seat_rate` or `max_seat_rate` in the 15 minutes before `participate_since`.
 
 #### What you bid
 

@@ -53,7 +53,8 @@ will store, so it no longer re-sends a request that already stands. Against toda
 v3.0.0, message for message.
 
 Users who do not update can avoid every problem with three settings: `max_stake: "0"`, `max_factor_ratio: 0`,
-and a `loan` of at least 700,000 GRAM with loan plus stake under 3,060,000.
+and a `loan` of at least 700,000 GRAM with loan plus all collateral (stake plus about 2,000 GRAM the borrower
+adds at a 3M loan) under 3,060,000.
 
 Decisions needed: see Open questions.
 
