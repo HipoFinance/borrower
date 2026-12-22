@@ -2,7 +2,7 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
-## v3.2.0 (unreleased): The treasury's recovery release
+## v3.2.0 (2026-12-22): The treasury's recovery release
 
 The treasury's recovery release (contract `d99b494`) keeps `get_treasury_state` at 39 values but changes
 what two of them mean. Index 34, the pool floor rate, is no longer set directly by the governor: it is the
