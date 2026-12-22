@@ -127,9 +127,13 @@ func LoadAnswering(config Borrow, minPayment *big.Int) (Answering, error) {
 	return a, nil
 }
 
-// defaultMaxPoolFloorRate is the starting pool floor rate, 585,938 nanoGRAM per GRAM, rounded up to a
-// whole GRAM per million lent. A governor raise above it stops the bids until the operator agrees.
-const defaultMaxPoolFloorRate = "586"
+// defaultMaxPoolFloorRate is the pool floor rate above which a config that does not set max_pool_floor_rate
+// stops bidding. From the treasury's recovery release the pool floor follows the measured rates (about 617 per
+// million lent at the release) and moves at each settlement, at most 25% up and 10% down. The default is a
+// little over twice 617, above three of the largest rises in a row by settlement (617 to about 1,205), so it
+// stops a config only on a governor reset of the measured rates or the reward share, or on a broken reading.
+// The earlier default, 586, was the governor's starting rate and would stop every such config at the release.
+const defaultMaxPoolFloorRate = "1250"
 
 // rateText is the only shape a rate may have: digits, and at most three decimals after a point. No sign,
 // no exponent, no bare point.

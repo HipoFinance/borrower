@@ -45,7 +45,8 @@ func ModeOf(n int) Mode {
 }
 
 // Indices of get_treasury_state added by the seat fee auction release: the smallest seat rate and the
-// governor's pool floor rate, both in nanoGRAM per GRAM lent.
+// pool floor rate, both in nanoGRAM per GRAM lent. The governor set the pool floor rate until the treasury's
+// recovery release; from it the rate follows the measured rates (see ReadBidState).
 const (
 	minSeatRateIndex   = 33
 	poolFloorRateIndex = 34

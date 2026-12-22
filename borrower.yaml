@@ -57,9 +57,9 @@ borrow:
     # max_seat_rate: "60" # a rate
 
     # The most pool floor per 1,000,000 GRAM lent you agree to pay. While the treasury's rate is above
-    # it, nothing is sent. The default is the starting rate rounded up; a raise by the governor pauses
-    # your bids until you raise this.
-    # max_pool_floor_rate: "586" # a rate
+    # it, nothing is sent. From the treasury's recovery release the floor follows the measured rates
+    # (about 617 at the release) and moves after each settlement; the default is a backstop above that.
+    # max_pool_floor_rate: "1250" # a rate
 
     # The first step of an answer, in the same unit. Each later answer in a round doubles it.
     # answer_step: "1" # a rate

@@ -75,6 +75,12 @@ If you do not update, three settings keep v3.0.0 clear of the new size refusals:
 the 5,000 GRAM margin covers it with room. Also do not edit `loan`, `seat_rate` or `max_seat_rate` in the
 15 minutes before `participate_since`.
 
+If you stay on v3.0.0 or v3.1.0 through the treasury's recovery release, change two more things before it
+lands. Set `max_pool_floor_rate` (to 1250, say): both versions default to 586, and the floor goes to about
+617 per 1,000,000 at the release, so they stop bidding then. And neither reads the maximum stake the
+governor may store at index 30: with a maximum of 3,000,000 GRAM, keep `loan` plus `stake` at most
+2,995,000, or the treasury refuses the request, up to three times a round.
+
 #### What you bid
 
 Against a treasury before the seat fee auction, a request carries three numbers you choose:
@@ -148,9 +154,15 @@ sample `borrower.yaml`'s zero defaults, with `min_payment` 0 and a `loan` of the
 At the upgraded treasury the last two values of `get_treasury_state` (indices 33 and 34) are the
 **minimum seat rate** (50 GRAM per 1,000,000 lent when it started) and the **pool floor rate** (about
 586 per 1,000,000 when it started). A bid below the minimum is refused (exit code 114). Every loan owes
-the pool its floor, `ceil(pool_floor_rate × loan / 10^9)`, and the governor may change both rates in
-the fee-change window. The borrower bids at least the minimum, and it refuses to send while the pool
-floor rate is above `max_pool_floor_rate` (see *The seat fee auction*).
+the pool its floor, `ceil(pool_floor_rate × loan / 10^9)`. The governor may change the minimum seat rate
+in the fee-change window. Until the treasury's recovery release the governor sets the pool floor rate
+too. From that release the treasury works it out (the governor can still reset the rates it comes from): the pool's share of the higher of the last two measured
+rates, about 617 per 1,000,000 at the release. It can then move after each settlement, at most 25% up or
+10% down, also while bids are open. A request keeps the `min_payment` it was placed with. When the floor
+rises, the borrower leaves a standing request as it is; when it falls by enough that the request's `min_payment`
+drops by at least one request fee, the borrower sends the request again at the lower floor, since the pool is
+paid on the stored value. The borrower bids at least the minimum, and it refuses to send while
+the pool floor rate is above `max_pool_floor_rate` (see *The seat fee auction*).
 
 Requests are public the moment they land. Replacing a request costs another request fee and keeps
 your collateral: the borrower sends only the fee and whatever the posted collateral falls short of.
@@ -234,18 +246,21 @@ loads. A rate of 3,906.25 or more is refused too, because the treasury refuses i
   `max_seat_rate`, and logs that it did.
 - **`max_seat_rate`**: the most seat fee per 1,000,000 GRAM lent. There is no default: until it is set,
   nothing is sent, even when the treasury's minimum is 0. A bid or an answer is never above it.
-- **`max_pool_floor_rate`**: the most pool floor per 1,000,000 GRAM lent. It defaults to 586, the
-  starting rate rounded up. While the treasury's rate is above it, nothing is sent and the log names the
-  rate and this setting.
+- **`max_pool_floor_rate`**: the most pool floor per 1,000,000 GRAM lent. It defaults to 1,250. While
+  the treasury's rate is above it, nothing is sent and the log names the rate and this setting. Before
+  v3.2.0 the default was 586, which the recovery release's floor of about 617 is already above.
 - **`max_seat_fee`**: in this mode, the most seat fee per loan including top-up (see below). It is
   checked only when own stake, `topup_headroom` or extra collateral already posted could buy top-up.
   With 39 values the top-up pays no seat fee and this check is skipped.
 
-The default for `max_pool_floor_rate` is a trade-off. A raise of the pool floor is a price change you
-never agreed to, so the borrower pauses until you opt in. The cost of pausing is that capital left
-unlent earns stakers nothing for the round, and the default limits the governor's use of the floor as a
-lever. Set a higher value if you would rather keep bidding through a raise. A raise should be announced
-ahead of the fee-change window so operators can decide.
+From the recovery release the pool floor follows what loans actually earned. A settlement moves it at
+most 25% up or 10% down. The governor can still move it in one step, by resetting the measured rates
+(`set_deposit_pricing`) or changing the reward share, and this setting is your guard against that. The
+default is a little over twice the floor at the release, above three of the largest rises in a row by
+settlement. Set a lower value if you want the borrower to pause sooner; the cost of pausing is that
+capital left unlent earns stakers nothing for the round. If you set 586 yourself, or run v3.0.0 or
+v3.1.0 on their default, raise it before the treasury's recovery release, or the borrower stops bidding
+the moment the release lands.
 
 Answering outbids works as before, with the rate in place of `min_payment`, up to `max_seat_rate`. The
 first answer steps up by `answer_step` (1 GRAM per 1,000,000 lent by default), and each later answer in

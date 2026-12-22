@@ -462,23 +462,33 @@ func TestMaxPoolFloorRateIsTheOperatorsConsent(t *testing.T) {
 	}
 	in := testSeatInputs(t)
 	in.Cfg = cfg
-	in.RPool = bi(586000)
-	if _, why := PlanSeatTerms(in); why != "" {
-		t.Errorf("586,000 with the default: %q", why)
+	// The governor's 570 on the treasury before the recovery release, the measured 615 after it, and three of
+	// the largest rises in a row from there (615 x 1.25^3 = 1,201) all bid with the default.
+	for _, rate := range []int64{570000, 585938, 615000, 1201172, 1250000} {
+		in.RPool = bi(rate)
+		if _, why := PlanSeatTerms(in); why != "" {
+			t.Errorf("%v with the default: %q", rate, why)
+		}
 	}
-	in.RPool = bi(586001)
+	in.RPool = bi(1250001)
 	_, why := PlanSeatTerms(in)
 	if why == "" || !strings.Contains(why, "max_pool_floor_rate") {
-		t.Errorf("586,001 with the default: %q, want a refusal naming max_pool_floor_rate", why)
+		t.Errorf("1,250,001 with the default: %q, want a refusal naming max_pool_floor_rate", why)
 	}
 	// The log names the treasury's rate, in the config's unit.
-	if !strings.Contains(why, "586.001") {
+	if !strings.Contains(why, "1250.001") {
 		t.Errorf("the refusal does not name the treasury's rate: %q", why)
 	}
-	cfg, _ = LoadSeatConfig(Borrow{MaxSeatRate: "100", MaxPoolFloorRate: "700"})
+	cfg, _ = LoadSeatConfig(Borrow{MaxSeatRate: "100", MaxPoolFloorRate: "1300"})
 	in.Cfg = cfg
 	if _, why := PlanSeatTerms(in); why != "" {
 		t.Errorf("a raised setting: %q", why)
+	}
+	// An operator's own setting still binds: 586, the old default written out, stops at the measured 615.
+	cfg, _ = LoadSeatConfig(Borrow{MaxSeatRate: "100", MaxPoolFloorRate: "586"})
+	in.Cfg, in.RPool = cfg, bi(615000)
+	if _, why := PlanSeatTerms(in); why == "" {
+		t.Error("615 bid with max_pool_floor_rate 586")
 	}
 }
 
@@ -1239,7 +1249,7 @@ func TestSeatConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Min || c.MaxRate != nil || c.MaxPoolRate.Cmp(bi(586000)) != 0 || c.Step.Cmp(bi(1000)) != 0 ||
+	if !c.Min || c.MaxRate != nil || c.MaxPoolRate.Cmp(bi(1250000)) != 0 || c.Step.Cmp(bi(1000)) != 0 ||
 		c.Headroom.Sign() != 0 {
 		t.Errorf("defaults: %+v", c)
 	}

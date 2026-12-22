@@ -234,7 +234,7 @@ func RequestLoan() (wait time.Duration) {
 	seat := bid.Mode == ModeSeat
 	var limits *SizeLimits
 	if bid.MinLoan != nil {
-		limits = NewSizeLimits(bid.MinLoan, configMaxStake, maxStakeFactor)
+		limits = NewSizeLimits(bid.MinLoan, bid.MaxStakeLimit, configMaxStake, maxStakeFactor)
 	}
 	participations, stopped, borrowerFee, floors, seatFee := bid.Participations, bid.Stopped, bid.BorrowerFee,
 		bid.Floors, bid.SeatFee
@@ -489,11 +489,28 @@ func RequestLoan() (wait time.Duration) {
 		}
 	}
 	// A standing request is kept only while it is the bid this config makes AND its collateral still
-	// covers what the treasury checks: a higher punishment or more own stake needs a top-up.
+	// covers what the treasury checks: a higher punishment or more own stake needs a top-up. In seat mode
+	// that collateral is sized on the request's own stored pool floor, which the treasury keeps until the
+	// request is replaced: a pool floor that moved after a settlement is no reason to re-send.
+	standingCovered := func() bool {
+		need := collateral
+		if seat {
+			if SeatFloorFell(standing, seatTerms, requestLoanFee) {
+				log.Printf("   📉 The pool floor fell below the standing request's %v GRAM; sending it again at %v GRAM",
+					grams(standing.MinPayment), grams(seatTerms.Pool))
+				return false
+			}
+			var ok bool
+			if need, ok = StandingSeatCollateral(seatIn, seatTerms, standing, price, collateral); !ok {
+				return false
+			}
+		}
+		return standing.StakeAmount.Cmp(need) >= 0
+	}
 	if standing != nil && ((seat && limits != nil && standing.UnchangedSeatLimits(loan, price, rewardShare,
 		configuredCap)) || (seat && limits == nil && standing.UnchangedSeat(loan, price, rewardShare, maxStake)) ||
 		(!seat && standing.Unchanged(loan, minPayment, rewardShare, maxStake))) &&
-		standing.StakeAmount.Cmp(collateral) >= 0 {
+		standingCovered() {
 		if sent.round == nextRoundSince {
 			log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
 			sent = sendRecord{}
@@ -700,6 +717,10 @@ func RequestLoan() (wait time.Duration) {
 		// to send again before bidding closes.
 		sent.record(nextRoundSince, price, staked, time.Now())
 		sent.loan = new(big.Int).Set(loan)
+		sent.poolFloor = nil
+		if seat {
+			sent.poolFloor = new(big.Int).Set(seatTerms.Pool)
+		}
 	}
 
 	var tx *tlb.Transaction
@@ -743,6 +764,9 @@ type sendRecord struct {
 	collateral *big.Int
 	// loan is the loan that send carried, for the last window's rule against lowering.
 	loan *big.Int
+	// poolFloor is the pool floor (min_payment) the treasury stores for a seat mode send, nil in old mode. A
+	// view that still shows a higher stored floor has not seen a resend made because the floor fell.
+	poolFloor *big.Int
 	// lt is the wallet transaction that sent it. The treasury processes the message after it, so a
 	// view in which the treasury's last transaction is no later than this has not seen it yet.
 	lt uint64
@@ -813,6 +837,11 @@ func (s sendRecord) settleSeatLimits(round uint32, standing *Request, loan *big.
 
 func (s sendRecord) settleSeatWith(round uint32, standing *Request, unchanged bool) bool {
 	if s.round != round || s.minPayment == nil || s.collateral == nil || !unchanged {
+		return false
+	}
+	// A resend made because the floor fell carries the same fee and no more collateral, so the old request
+	// would pass the checks below. Its higher stored floor shows the view has not seen the resend yet.
+	if s.poolFloor != nil && standing.MinPayment.Cmp(s.poolFloor) > 0 {
 		return false
 	}
 	switch standing.SeatFee.Cmp(s.minPayment) {
@@ -1028,10 +1057,11 @@ type BidState struct {
 	// RewardShare is nil on a treasury without index 26, which RequestLoan refuses to bid on.
 	RewardShare *uint16
 	Floors      *AuctionFloors
-	// Limits is true from 39 values on (the loan size limits), and MinLoan is then index 29 in nanoGRAM, nil
-	// when it could not be read. Floors is nil then: indices 29 and 30 do not mean the floors any more.
-	Limits  bool
-	MinLoan *big.Int
+	// Limits is true from 39 values on (the loan size limits), and MinLoan is then index 29 and MaxStakeLimit
+	// index 30, both in nanoGRAM, nil when they could not be read. MaxStakeLimit is 0 for no stored maximum.
+	// Floors is nil then: indices 29 and 30 do not mean the floors any more.
+	Limits                 bool
+	MinLoan, MaxStakeLimit *big.Int
 	// SeatFee is the flat seat fee of a min_payment mode treasury, 0 in seat mode.
 	SeatFee *big.Int
 	// MinSeatRate and PoolFloorRate are indices 33 and 34, set in seat mode only.
@@ -1049,8 +1079,8 @@ func intAt(state *ton.ExecutionResult, i uint) (*big.Int, error) {
 }
 
 // ReadBidState reads what bidding needs from get_treasury_state. The tuple has been append-only since the
-// 2026-09-07 release (it no longer mirrors storage order). Its 35 values are (a treasury before the seat
-// fee release has 31, one before the seat fee auction 33):
+// 2026-09-07 release (it no longer mirrors storage order). Its 39 values are (a treasury before the seat
+// fee release has 31, one before the seat fee auction 33, one before the loan size limits 35):
 //
 //	 0 total_coins             8 rounds_imbalance    16 halter             24 mid_rate
 //	 1 total_tokens            9 stopped?            17 governor           25 mid_round
@@ -1061,11 +1091,21 @@ func intAt(state *ton.ExecutionResult, i uint) (*big.Int, error) {
 //	 6 parent                 14 window_duration     22 bill_codes         30 stake_cap_floor
 //	 7 participations         15 last_settled_round  23 old_parents
 //	31 seat_fee            32 seat_fee_recipient   33 min_seat_rate    34 pool_floor_rate
+//	35 last_measured_rate  36 previous_measured_rate  37 margin  38 assumed_fine
+//
+// From 39 values on, 29 is the minimum loan and 30 the stored maximum stake (0 for none, and 0 on the
+// treasury before the stored maximum, which reads the same), both in whole GRAM. Index 34 is the pool floor
+// rate in nanoGRAM per GRAM lent, and a request's min_payment is ceil(index 34 x loan / 10^9) in every seat
+// mode treasury. What sets it differs: a governor order until the treasury's recovery release, and from it
+// the pool's take of the higher of indices 35 and 36, ceil(max(35, 36) x (65535 - reward_share) / 65535),
+// which moves when a round settles (at most 25% up or 10% down) while bids are open. A standing request
+// keeps the min_payment it was placed with.
 //
 // In min_payment mode (31 to 34 values) this reads 7, 9, 20, 26 and 28-31 exactly as v2.5.0 did. In seat
 // mode (35 or more) it also reads 33 and 34, with a type and range check on each, and refuses while 28
 // or 31 is non-zero: such a treasury still means an efficiency floor or a flat fee, and is never sent
-// the new message. Fewer than 31 values is a treasury this version does not know.
+// the new message. In limits mode (39 or more) it reads 29 and 30 as the limits and never as the floors.
+// Fewer than 31 values is a treasury this version does not know.
 func ReadBidState(state *ton.ExecutionResult) BidState {
 	n := len(state.AsTuple())
 	b := BidState{Mode: ModeOf(n), SeatFee: new(big.Int)}
@@ -1121,7 +1161,23 @@ func ReadBidState(state *ton.ExecutionResult) BidState {
 				b.NoBid = fmt.Sprintf("The minimum loan (get_treasury_state index %d) is %v, out of range", minLoanIndex, v)
 				return b
 			}
-			b.MinLoan = new(big.Int).Mul(v, oneGram)
+			minLoan := new(big.Int).Mul(v, oneGram)
+			// The stored maximum stake, 0 for none: the third term of the stake ceiling. Never the retired
+			// stake cap floor here, which would raise a cap instead of lowering the ceiling.
+			v, err = intAt(state, maxStakeLimitIndex)
+			if err != nil {
+				b.NoBid = fmt.Sprintf("Cannot read the maximum stake (get_treasury_state index %d): %v",
+					maxStakeLimitIndex, err)
+				return b
+			}
+			if v.Sign() < 0 || v.BitLen() > 32 {
+				b.NoBid = fmt.Sprintf("The maximum stake (get_treasury_state index %d) is %v, out of range",
+					maxStakeLimitIndex, v)
+				return b
+			}
+			// Both are set together, after both reads, so a failed read of either leaves both nil: RequestLoan
+			// builds the size limits before it looks at NoBid.
+			b.MinLoan, b.MaxStakeLimit = minLoan, new(big.Int).Mul(v, oneGram)
 		}
 	}
 
@@ -1147,7 +1203,8 @@ func ReadBidState(state *ton.ExecutionResult) BidState {
 	}
 
 	// Indices 28-30: the auction floors, since the auction-floors release. Nil on a treasury without
-	// them, which enforces none of them.
+	// them, which enforces none of them, and nil in limits mode, where 29 and 30 are the limits: read as
+	// stake_cap_floor, a stored maximum stake would raise borrow.max_stake up to it (FloorCap).
 	// Index 31: the seat fee, since the seat fee release. 0 on a treasury without it, which charges none.
 	if !b.Limits {
 		b.Floors = loadAuctionFloors(state)

@@ -2,6 +2,39 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
+## v3.2.0 (unreleased): The treasury's recovery release
+
+The treasury's recovery release (contract `d99b494`) keeps `get_treasury_state` at 39 values but changes
+what two of them mean. Index 34, the pool floor rate, is no longer set directly by the governor: it is the
+pool's share of the higher of the last two measured rates (indices 35 and 36), and it moves after each
+settlement, at most 25% up or 10% down, also while bids are open. The governor can still move it in one
+step by resetting those rates (`set_deposit_pricing`) or changing the reward share. Index 30 becomes the stored maximum
+stake, in whole GRAM, 0 for none.
+
+- **Raise `max_pool_floor_rate` if you set 586, or if you stay on v3.0.0 or v3.1.0.** Read from the chain
+  on 2026-12-22, the floor goes from 570 to about 617 per 1,000,000 lent the moment the release lands, so
+  a config that names 586, and both earlier versions on their default of 586, stop bidding then. Update,
+  or set it, before the release. Those versions also do not read the stored maximum stake (below).
+- **The default `max_pool_floor_rate` is now 1,250**, up from 586. That is a little over twice the
+  floor at the release and above three of the largest rises in a row by settlement. It still guards
+  against a governor reset of the rates and against a broken reading.
+- **A standing request keeps its own pool floor when the floor rises.** The treasury stores each request's
+  `min_payment` and settles the loan on it, so the standing check sizes the collateral on the stored value,
+  and a floor that rose after a settlement no longer causes a re-send and another request fee. A floor that
+  fell does, when the request's `min_payment` drops by at least one request fee: the request is sent again at
+  the lower floor. A performing loan pays the larger of its share and nine tenths of the stored value, so
+  the lower floor saves money only in a round that earns more than a tenth below the old rate, or for a loan
+  that is not elected, and then a 10% fall saves tens of GRAM per million. In other rounds the resend costs
+  one request fee. The owner keeps it as insurance (2026-12-22). A higher fine (config 40) still needs a
+  top-up.
+- **The stored maximum stake lowers the stake ceiling.** In limits mode index 30 is read as the third
+  term of the ceiling, never as the retired stake cap floor, which would have raised `max_stake` to it.
+  The 0 of today's treasury adds nothing, so one reading serves both versions.
+- **Config:** no new keys. The README (what you bid, the seat fee auction, the advice for those who do not
+  update) and the `borrower.yaml` comment for `max_pool_floor_rate` are updated.
+- **Left open:** the release's batch settlement (`settle_parked_loans`) and the fine charged on a
+  settled loan are not read here; this borrower does not parse settlement logs.
+
 ## v3.1.0 (2026-12-15): The treasury's loan size limits
 
 The treasury's next release (contract `e216cc1`) refuses a loan under a minimum (index 29 of

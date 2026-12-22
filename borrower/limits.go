@@ -7,16 +7,19 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 )
 
-// The treasury's loan size limits (contract e216cc1): a loan under the minimum loan is refused, and so is a
-// stake, loan plus collateral, over the stake ceiling. Everything here is pure, and a nil *SizeLimits is a
-// treasury without the limits, for which every check passes.
+// The treasury's loan size limits (contract e216cc1, and the stored maximum stake since contract d99b494): a
+// loan under the minimum loan is refused, and so is a stake, loan plus collateral, over the stake ceiling.
+// Everything here is pure, and a nil *SizeLimits is a treasury without the limits, for which every check passes.
 
-// limitsLength is the number of get_treasury_state values from which the limits apply, and minLoanIndex
-// where the minimum loan sits in them. Index 30 is retired: it reads the old stake cap floor until the
-// governor's second order, then 0, and is never read.
+// limitsLength is the number of get_treasury_state values from which the limits apply, minLoanIndex where the
+// minimum loan sits in them, and maxStakeLimitIndex where the stored maximum stake does. Index 30 held the
+// retired stake cap floor; it reads 0 on the treasury of contract e216cc1, and from contract d99b494 on it is
+// the stored maximum stake in whole GRAM, 0 for none. Read as a maximum stake, the 0 of the older treasury
+// adds nothing, so one reading serves both.
 const (
-	limitsLength = 39
-	minLoanIndex = 29
+	limitsLength       = 39
+	minLoanIndex       = 29
+	maxStakeLimitIndex = 30
 )
 
 // lastWindow is how long before participate_since a request that lowers the loan or the seat fee per GRAM
@@ -30,26 +33,33 @@ func LimitsModeOf(n int) bool { return n >= limitsLength }
 type SizeLimits struct {
 	// MinLoan is index 29, the least a loan may be on its own.
 	MinLoan *big.Int
-	// Ceiling is the stake ceiling T.
+	// MaxStakeLimit is index 30 in nanoGRAM, the stored maximum stake, 0 for none.
+	MaxStakeLimit *big.Int
+	// Ceiling is the stake ceiling.
 	Ceiling *big.Int
 	// Factor is config 17's max_stake_factor, out of 65536: the least max_factor a new_stake may sign.
 	Factor uint32
 }
 
-// StakeCeiling is the contract's stake_ceiling: min(floor(min_loan x factor / 65536), config max_stake), all in
-// nanoGRAM. The product is far above 2^64, so it is big integer.
-func StakeCeiling(minLoan, configMaxStake *big.Int, factor uint32) *big.Int {
-	t := new(big.Int).Mul(minLoan, new(big.Int).SetUint64(uint64(factor)))
-	t.Rsh(t, 16)
-	if configMaxStake.Cmp(t) < 0 {
-		return new(big.Int).Set(configMaxStake)
+// StakeCeiling is the contract's stake_ceiling: min(floor(min_loan x factor / 65536), config max_stake), and
+// also the stored maximum stake when that is above 0, all in nanoGRAM. The product is far above 2^64, so it is
+// big integer.
+func StakeCeiling(minLoan, maxStakeLimit, configMaxStake *big.Int, factor uint32) *big.Int {
+	ceiling := new(big.Int).Mul(minLoan, new(big.Int).SetUint64(uint64(factor)))
+	ceiling.Rsh(ceiling, 16)
+	if configMaxStake.Cmp(ceiling) < 0 {
+		ceiling.Set(configMaxStake)
 	}
-	return t
+	if maxStakeLimit.Sign() > 0 && maxStakeLimit.Cmp(ceiling) < 0 {
+		ceiling.Set(maxStakeLimit)
+	}
+	return ceiling
 }
 
-// NewSizeLimits computes the limits from index 29 (nanoGRAM) and config 17 of the same block.
-func NewSizeLimits(minLoan, configMaxStake *big.Int, factor uint32) *SizeLimits {
-	return &SizeLimits{MinLoan: minLoan, Ceiling: StakeCeiling(minLoan, configMaxStake, factor), Factor: factor}
+// NewSizeLimits computes the limits from indices 29 and 30 (nanoGRAM) and config 17 of the same block.
+func NewSizeLimits(minLoan, maxStakeLimit, configMaxStake *big.Int, factor uint32) *SizeLimits {
+	return &SizeLimits{MinLoan: minLoan, MaxStakeLimit: maxStakeLimit,
+		Ceiling: StakeCeiling(minLoan, maxStakeLimit, configMaxStake, factor), Factor: factor}
 }
 
 // SendCap is the max_stake to send for a configured one c: a non-zero cap below the ceiling is raised to it,

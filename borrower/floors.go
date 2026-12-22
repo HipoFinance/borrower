@@ -15,7 +15,9 @@ import (
 //   - MinRequestStake: a request whose loan + collateral is below it is refused the same way.
 //   - StakeCapFloor: a non-zero max_stake below it is not refused but raised to it, and stored raised.
 //
-// The two stakes are held here in nanoGRAM; the treasury stores and returns them in whole GRAM.
+// The two stakes are held here in nanoGRAM; the treasury stores and returns them in whole GRAM. In limits
+// mode (39 values) indices 29 and 30 are the minimum loan and the stored maximum stake, so the floors are
+// not read there (ReadBidState leaves them nil).
 type AuctionFloors struct {
 	MinEfficiency   uint64
 	MinRequestStake *big.Int

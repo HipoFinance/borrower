@@ -14,7 +14,7 @@ type SeatInputs struct {
 	Loan *big.Int
 	// Stake is borrow.stake, own stake that rides on top of the collateral.
 	Stake *big.Int
-	// MaxStake is the cap sent, after the raise to stake_cap_floor; 0 for no cap.
+	// MaxStake is the cap sent, after the raise to stake_cap_floor or to the stake ceiling; 0 for no cap.
 	MaxStake *big.Int
 	// Posted is the collateral of our standing request, 0 when there is none.
 	Posted *big.Int
@@ -174,6 +174,39 @@ func SizeSeatBid(in SeatInputs, t SeatTerms, fee *big.Int) SeatBid {
 		"agree to it, or set borrow.stake and borrow.topup_headroom to 0", what, grams(b.TopUp),
 		grams(b.FeeWithTopUp), tlb.FromNanoTON(in.MaxSeatFee).String())
 	return b
+}
+
+// SeatFloorFell is true when the pool floor in force is below the one the standing request stored by at least
+// requestFee, so the request is sent again at the lower floor. A performing loan pays the larger of its share
+// and nine tenths of the stored min_payment, so the lower floor saves money only in a round that earns more than
+// a tenth below the old rate, or for a loan that is not elected; then a 10% fall saves tens of GRAM per million
+// lent. Otherwise the resend costs one request fee. The owner keeps it as insurance (2026-12-22). A fall smaller
+// than the fee (a rounding step when the higher measured rate rolls off) is never resent. A floor that rose is no reason to resend: the stored, lower min_payment is kept
+// (StandingSeatCollateral).
+func SeatFloorFell(standing *Request, t SeatTerms, requestFee *big.Int) bool {
+	saving := new(big.Int).Sub(standing.MinPayment, t.Pool)
+	return saving.Sign() > 0 && saving.Cmp(requestFee) >= 0
+}
+
+// StandingSeatCollateral is the collateral a standing seat request needs to stay as it is, at fee F, and
+// false when the closed form comes out short of the treasury's punishment figure. It is SizeSeatBid's
+// collateral on the request's own stored pool floor (MinPayment) and burn floor, not on the pool floor of a
+// new bid: the treasury keeps the stored min_payment until the request is replaced, and decide_loan_requests
+// and recovery read that, so a pool floor that rose after a settlement while the request stood is no
+// reason to top it up and pay another request fee. current is the collateral already sized for a new bid
+// (t.Pool and t.Burn), returned as it is when the standing request's floors are the same, which saves a
+// punishment read.
+func StandingSeatCollateral(in SeatInputs, t SeatTerms, standing *Request, fee, current *big.Int) (*big.Int, bool) {
+	burn := new(big.Int)
+	if standing.BorrowerFee > 0 {
+		burn.Set(minBurn)
+	}
+	if standing.MinPayment.Cmp(t.Pool) == 0 && burn.Cmp(t.Burn) == 0 {
+		return current, true
+	}
+	s, _, ok := SizeSeatRequest(in.Loan, standing.MinPayment, burn, fee, in.Stake, in.Cfg.Headroom, in.Flat,
+		in.Prop, in.Punishment)
+	return s, ok
 }
 
 func grams(v *big.Int) string {

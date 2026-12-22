@@ -13,7 +13,7 @@ var mainnetMaxStake = new(big.Int).Mul(big.NewInt(10_000_000), oneGram)
 
 func limitsAt(t *testing.T, minLoan string) *SizeLimits {
 	t.Helper()
-	return NewSizeLimits(gram(t, minLoan), mainnetMaxStake, mainnetFactor)
+	return NewSizeLimits(gram(t, minLoan), new(big.Int), mainnetMaxStake, mainnetFactor)
 }
 
 func TestLimitsModeByLength(t *testing.T) {
@@ -83,11 +83,11 @@ func TestStakeCeiling(t *testing.T) {
 		t.Fatal("the product fits in 64 bits, so this test proves nothing")
 	}
 	// The network's own maximum binds when the factor is raised.
-	if got := StakeCeiling(gram(t, "680000"), mainnetMaxStake, 16*65536); got.Cmp(mainnetMaxStake) != 0 {
+	if got := StakeCeiling(gram(t, "680000"), new(big.Int), mainnetMaxStake, 16*65536); got.Cmp(mainnetMaxStake) != 0 {
 		t.Errorf("T with a factor of 16: %v, want the config's max_stake", got)
 	}
 	// Floor of the division, not the rounded one: 3 nano at a factor of 1.5 is 4.
-	if got := StakeCeiling(bi(3), mainnetMaxStake, 98304); got.Cmp(bi(4)) != 0 {
+	if got := StakeCeiling(bi(3), new(big.Int), mainnetMaxStake, 98304); got.Cmp(bi(4)) != 0 {
 		t.Errorf("floor(3 x 1.5) = %v", got)
 	}
 }
