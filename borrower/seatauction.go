@@ -78,6 +78,24 @@ func ceilMulDiv(a, b, d *big.Int) *big.Int {
 // rounded up, so the fee is never below the rate it is meant to pay.
 func SeatFeeFor(rate, loan *big.Int) *big.Int { return ceilMulDiv(rate, loan, oneGram) }
 
+// lastMinutesRaise is auction::min_raise in the contract: the least a change made in the last 15 minutes before
+// the close must add to the seat fee rate, in nanoGRAM per GRAM lent. It is 1 GRAM per 1,000,000 lent.
+var lastMinutesRaise = big.NewInt(1000)
+
+// KeptSeatFee is the least seat fee on a loan that does not lower the exact rate of a request with oldSeatFee on
+// oldLoan: the request a change replaces. The treasury compares the exact rates, so it is rounded up.
+func KeptSeatFee(oldSeatFee, oldLoan, loan *big.Int) *big.Int {
+	return ceilMulDiv(oldSeatFee, loan, oldLoan)
+}
+
+// RaisedSeatFee is the least seat fee on a loan that raises the exact rate of that request by lastMinutesRaise. It
+// is the treasury's own test solved for the seat fee: one fraction, rounded up once, so one nanoGRAM less fails.
+func RaisedSeatFee(oldSeatFee, oldLoan, loan *big.Int) *big.Int {
+	n := new(big.Int).Mul(oldSeatFee, oneGram)
+	n.Add(n, new(big.Int).Mul(lastMinutesRaise, oldLoan))
+	return ceilMulDiv(n, loan, new(big.Int).Mul(oldLoan, oneGram))
+}
+
 // PoolFloorFor is the pool floor of a loan, ceil(rate x loan / 10^9), as request_loan_v2 rounds it.
 func PoolFloorFor(rate, loan *big.Int) *big.Int { return ceilMulDiv(rate, loan, oneGram) }
 
@@ -264,9 +282,10 @@ func SeatRankOf(address *big.Int, r Request) RankedRequest {
 // SeatAnswer is the seat fee that outranks the highest outranking request the cap can beat, or nil when
 // there is none. current is our standing seat fee, which an answer never lowers. k is the number of
 // answers already sent this round: the step is delta x 2^k, so two borrowers cannot spend their answers
-// on small steps and the one willing to pay more ends on top. fMin is the fee at the treasury's minimum
-// rate and fCap the fee at max_seat_rate.
-func SeatAnswer(current, loan, fMin, fCap, delta *big.Int, k int, outranking []RankedRequest) *big.Int {
+// on small steps and the one willing to pay more ends on top. least is the least fee the treasury takes: the
+// fee at its minimum rate, or in the last 15 minutes before the close the standing rate raised by the step.
+// There is no answer when it is above fCap, the fee at max_seat_rate.
+func SeatAnswer(current, loan, least, fCap, delta *big.Int, k int, outranking []RankedRequest) *big.Int {
 	var bestK *big.Int
 	var bestNeed *big.Int
 	for _, r := range outranking {
@@ -287,13 +306,13 @@ func SeatAnswer(current, loan, fMin, fCap, delta *big.Int, k int, outranking []R
 	}
 	step := new(big.Int).Lsh(delta, uint(k))
 	f1 := new(big.Int).Add(bestNeed, ceilMulDiv(step, loan, oneGram))
-	if f1.Cmp(fMin) < 0 {
-		f1.Set(fMin)
+	if f1.Cmp(least) < 0 {
+		f1.Set(least)
 	}
 	if f1.Cmp(fCap) > 0 {
 		f1.Set(fCap)
 	}
-	if f1.Cmp(current) <= 0 || !RateCapOK(f1, loan) {
+	if f1.Cmp(least) < 0 || f1.Cmp(current) <= 0 || !RateCapOK(f1, loan) {
 		return nil
 	}
 	return f1
@@ -338,7 +357,9 @@ func RateString(perGram *big.Int) string {
 	return strings.TrimSuffix(s, ".")
 }
 
-// RateOf is the seat fee rate of a fee on a loan, in nanoGRAM per GRAM lent, for the logs.
+// RateOf is the seat fee rate of a fee on a loan in the unit of the config, whole nanoGRAM per GRAM lent,
+// rounded down. It is for the logs and for the comparison with max_seat_rate, where the nanoGRAM that rounding a
+// fee up adds must not count. The treasury's own rules are always tested on the exact fee.
 func RateOf(seatFee, loan *big.Int) *big.Int {
 	r := new(big.Int).Mul(seatFee, oneGram)
 	return r.Quo(r, loan)

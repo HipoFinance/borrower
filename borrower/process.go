@@ -208,7 +208,7 @@ func RequestLoan() (wait time.Duration) {
 	lastRequestError = nil
 	defer func() {
 		if err := recover(); err != nil {
-			wait = 0
+			wait = knownAuction.retry(time.Now(), sent)
 			lastRequestError = fmt.Errorf("%v", err)
 			log.Printf("   ❌ %s", err)
 			resetApi()
@@ -247,6 +247,8 @@ func RequestLoan() (wait time.Duration) {
 		rewardShare = *bid.RewardShare
 	}
 
+	forgetOtherRounds(nextRoundSince)
+
 	formattedNextRoundSince := time.Unix(int64(nextRoundSince), 0).Format(TimeFormat)
 
 	wait = time.Until(time.Unix(int64(nextRoundSince+stakeHeldFor+60), 0))
@@ -255,7 +257,8 @@ func RequestLoan() (wait time.Duration) {
 		return notSending(0, "↩️", "Borrow config is inactive")
 	}
 	if bid.NoBid != "" {
-		return notSending(0, "⚠️ ", bid.NoBid)
+		// Often a failed read, so it is tried again as soon as a failed pass is.
+		return notSending(knownAuction.retry(time.Now(), sent), "⚠️ ", bid.NoBid)
 	}
 
 	adnlAddressBigInt := loadAdnlAddress(config.ValidatorEngine.AdnlAddress)
@@ -330,12 +333,18 @@ func RequestLoan() (wait time.Duration) {
 	now := uint32(time.Now().Unix())
 	// recheck is how soon to look again: while answering, on the poll schedule, otherwise as asked.
 	recheck := func(base time.Duration) time.Duration {
+		if seat {
+			return seatRecheck(base, time.Now(), nextRoundSince, auction, newRules && answering.Respond, sent)
+		}
 		if newRules && answering.Respond {
 			if p := PollInterval(uint32(time.Now().Unix()), auction.RequestDeadline(), auction.ParticipateSince); p > 0 && p < base {
 				return p
 			}
 		}
 		return base
+	}
+	if seat && newRules {
+		knownAuction = auctionTimes{round: nextRoundSince, auction: auction, answering: answering.Respond}
 	}
 	if newRules && auction.Status == 2 {
 		return notSending(wait, "⏩", fmt.Sprintf("The treasury accepts no loan requests for round %v now",
@@ -346,59 +355,105 @@ func RequestLoan() (wait time.Duration) {
 			"treasury the borrower knows")
 	}
 
-	// What a standing request is compared on, and what the next send carries as its price: min_payment, or
-	// in seat mode the seat fee.
-	var (
-		standing   *Request
-		answer     *big.Int
-		collateral *big.Int
-		price      *big.Int
-		seatIn     SeatInputs
-		seatTerms  SeatTerms
-		seatBid    SeatBid
-	)
-	// sizeSeat sizes the seat bid at fee f, and says why it cannot be sent when it cannot.
-	sizeSeat := func(f *big.Int) (string, bool) {
-		seatBid = SizeSeatBid(seatIn, seatTerms, f)
-		if !seatBid.OK {
-			return seatBid.Refusal, false
+	// passAnswering is this pass's policy: the configured one, but with answering off until the answers already
+	// sent this round are counted. A copy, so that recheck keeps polling on the answer schedule and the retry comes
+	// on the next poll, not after the round. A failed recount is retried on the next pass; until one succeeds
+	// no answer is sent, and the first send and the standing check still work.
+	passAnswering := answering
+	recount := func(extract func(*cell.Cell, uint32) (*big.Int, bool)) {
+		if !newRules || !answering.Respond {
+			return
 		}
-		collateral = seatBid.Collateral
-		return "", true
+		if !state.counted {
+			if n, ok := recountAnswers(func() ([]*big.Int, error) {
+				return loadSentPrices(api, ctx, mainchainInfo, w.Address(), treasuryAddress, nextRoundSince,
+					int64(nextRoundSince)-2*int64(validatorsElectedFor), extract)
+			}); ok {
+				state.answers, state.counted = n, true
+				log.Printf("   🔢 Answers counted for round %v: %v", formattedNextRoundSince, state.answers)
+			}
+		}
+		// The standing bid is still never lowered with answering off: considerAnswer keeps max(configured, standing).
+		passAnswering.Respond = state.counted
 	}
 
+	// What this pass sends besides its loan and cap: the price (min_payment, or in seat mode the seat fee), the
+	// value of the message, the answer it is, if it is one, and when it may be signed. staked is the collateral the
+	// treasury holds once it lands, of a min_payment request, and plan is the whole of a seat request.
+	var (
+		price, value, staked, answer *big.Int
+		window                       sendWindow
+		plan                         SeatPlan
+	)
+
 	if seat {
-		standing = loadStandingRequest(participation, validatorKey)
+		standing := loadStandingRequest(participation, validatorKey)
 		posted := big.NewInt(0)
 		if standing != nil {
 			posted = standing.StakeAmount
 		}
 		flat, prop := loadPunishmentParams(api, ctx, mainchainInfo)
-		seatIn = SeatInputs{Loan: loan, Stake: stake, MaxStake: maxStake, Posted: posted, Slack: feeSlack,
-			RMin: bid.MinSeatRate, RPool: bid.PoolFloorRate, BorrowerFee: borrowerFee, Flat: flat, Prop: prop,
-			MaxSeatFee: maxSeatFeeOf(config.Borrow), Cfg: seatCfg, Limits: limits != nil,
-			Punishment: func(s *big.Int) *big.Int {
-				return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
-			}}
-		if standing != nil {
-			seatIn.Standing = standing
+		recount(requestLoanV2SeatFee)
+
+		pass := SeatPass{
+			In: SeatInputs{Loan: loan, Stake: stake, MaxStake: maxStake, Posted: posted, Slack: feeSlack,
+				RMin: bid.MinSeatRate, RPool: bid.PoolFloorRate, BorrowerFee: borrowerFee, Flat: flat, Prop: prop,
+				MaxSeatFee: maxSeatFeeOf(config.Borrow), Cfg: seatCfg, Limits: limits != nil,
+				Punishment: func(s *big.Int) *big.Int {
+					return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
+				}},
+			Standing: standing, RewardShare: rewardShare, ConfiguredCap: configuredCap, Limits: limits, Floors: floors,
+			MinStake: minStake, RequestFee: requestLoanFee, MaxFactor: maxFactor, Auction: auction,
+			Now:   uint32(time.Now().Unix()),
+			Round: formattedNextRoundSince, Participation: participation,
+			OurAddress: new(big.Int).SetBytes(validatorAddress.Data()), Answering: passAnswering, State: state,
+			Balance: func() *big.Int { return loadBalance(w, mainchainInfo) },
 		}
-		var why string
-		if seatTerms, why = PlanSeatTerms(seatIn); why != "" {
-			return notSending(0, "⛔", why)
+		if pass.lookForLastSend(&sent, nextRoundSince, time.Now(), func() uint64 {
+			return treasuryLastLT(api, ctx, mainchainInfo, treasuryAddress)
+		}, func() walletView {
+			return loadWalletView(api, ctx, mainchainInfo, w.WalletAddress())
+		}) {
+			log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
 		}
-		if seatTerms.Lifted {
-			log.Printf("   ℹ️  borrow.seat_rate of %v is below the treasury's minimum of %v; bidding the "+
-				"minimum, which max_seat_rate covers", RateString(seatCfg.Rate), RateString(bid.MinSeatRate))
+		plan = PlanSeatPass(pass)
+		if plan.KeptRate != "" && plan.KeptRate != state.keptRate {
+			log.Printf("   🔒 %v", plan.KeptRate)
+			state.keptRate = plan.KeptRate
 		}
-		price = seatTerms.FBid
-		if why, ok := sizeSeat(price); !ok {
-			return notSending(0, "⚠️ ", why)
+		for _, note := range plan.Notes {
+			log.Printf("   %v", note)
 		}
-		if !CoversMinStake(collateral, loan, minStake) {
-			return notSending(0, "⚠️ ", fmt.Sprintf("A loan of %v GRAM with %v GRAM of collateral is under the "+
-				"network's min_stake of %v GRAM plus 1; the treasury would refuse it. Raise borrow.loan",
-				tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(collateral).String(), tlb.FromNanoTON(minStake).String()))
+
+		switch plan.Outcome {
+		case seatStands:
+			log.Printf("   ⏩ Already participated in round %v", formattedNextRoundSince)
+			if pass.Unshown.InFlight || pass.Unshown.OldView {
+				return recheck(standingCheck)
+			}
+			sent = sendRecord{}
+			return recheck(wait)
+		case seatWaits:
+			next := recheck(standingCheck)
+			log.Printf("   🕐 Round %v does not show the request sent at %v yet; looking again in %v",
+				formattedNextRoundSince, sent.at.Format(TimeFormat), next)
+			return next
+		case seatStopped:
+			return notSending(wait, "❌", refusedSends(formattedNextRoundSince, seatFee))
+		case seatHeld:
+			if plan.ForTheRound {
+				return notSending(recheck(wait), plan.Icon, plan.Why)
+			}
+			return notSending(recheck(0), plan.Icon, plan.Why)
+		}
+
+		loan, maxStake, price, answer = plan.In.Loan, plan.In.MaxStake, plan.Bid.F, plan.Answer
+		value, window = plan.Value, plan.Window
+		if pass.Unshown.Exists {
+			logSendingAgain(formattedNextRoundSince, seatFee)
+		} else if standing != nil {
+			log.Printf("   ✏️  Updating last request to seat fee: %v GRAM, reward_share: %v, loan: %v, max_stake: %v",
+				tlb.FromNanoTON(price).String(), rewardShare, loan, maxStake)
 		}
 	} else {
 		// The operator's consent to the seat fee: above borrow.max_seat_fee (0 unless set) nothing is sent, so
@@ -407,7 +462,7 @@ func RequestLoan() (wait time.Duration) {
 			return notSending(0, "⛔", why)
 		}
 
-		collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
+		collateral, _ := SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
 			return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
 		})
 		if !CoversMinStake(collateral, loan, minStake) {
@@ -423,227 +478,106 @@ func RequestLoan() (wait time.Duration) {
 			return notSending(0, "⚠️ ", why)
 		}
 
-		standing = loadStandingRequest(participation, validatorKey)
-		price = minPayment
-	}
+		standing := loadStandingRequest(participation, validatorKey)
 
-	// Answering: under new rules with respond on, a standing request that another request outranks is
-	// replaced by one above the best request the ceiling can beat. Otherwise minPayment is untouched. In seat
-	// mode the same holds for the seat fee, and the ceiling is max_seat_rate.
-	if newRules && answering.Respond {
-		if !state.counted {
-			// A failed recount is retried on the next pass. Until one succeeds no answer is sent; the first
-			// send and the standing check still work.
-			extract := requestLoanMinPayment
-			if seat {
-				extract = requestLoanV2SeatFee
-			}
-			if n, ok := recountAnswers(func() ([]*big.Int, error) {
-				return loadSentPrices(api, ctx, mainchainInfo, w.Address(), treasuryAddress, nextRoundSince,
-					int64(nextRoundSince)-2*int64(validatorsElectedFor), extract)
-			}); ok {
-				state.answers, state.counted = n, true
-				log.Printf("   🔢 Answers counted for round %v: %v", formattedNextRoundSince, state.answers)
-			}
-		}
-		// This pass's policy: the configured one, but with answering off until the recount works. A copy, so
-		// that recheck keeps polling on the answer schedule and the retry comes on the next poll, not after
-		// the round.
-		passAnswering := answering
-		if !state.counted {
-			// The standing bid is still never lowered: considerAnswer keeps max(configured, standing).
-			passAnswering.Respond = false
-		}
-		if standing != nil {
+		// Answering: under new rules with respond on, a standing request that another request outranks is
+		// replaced by one above the best request the ceiling can beat. Otherwise minPayment is untouched.
+		recount(requestLoanMinPayment)
+		if newRules && answering.Respond && standing != nil {
 			// Our last send is in the view, outranked or not: it is not a refused request to send again.
-			if (seat && limits != nil && sent.settleSeatLimits(nextRoundSince, standing, loan, rewardShare,
-				configuredCap)) ||
-				(seat && limits == nil && sent.settleSeat(nextRoundSince, standing, loan, rewardShare, maxStake)) ||
-				(!seat && sent.settle(nextRoundSince, standing, loan, rewardShare, maxStake)) {
+			if sent.settle(nextRoundSince, standing, loan, rewardShare, maxStake) {
 				log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
 				sent = sendRecord{}
 			}
-			if seat {
-				var target *big.Int
-				target, answer = considerSeatAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
-					standing, passAnswering, state, loan, seatTerms, seatCfg.Step, formattedNextRoundSince)
-				if target.Cmp(price) != 0 {
-					// What is sent differs from the configured bid, so the collateral is sized for what is sent.
-					price = target
-					if why, ok := sizeSeat(price); !ok {
-						return notSending(0, "⚠️ ", why)
-					}
-				}
-			} else {
-				var target *big.Int
-				target, answer = considerAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
-					standing, passAnswering, state, loan, minPayment, formattedNextRoundSince)
-				if target.Cmp(minPayment) != 0 {
-					// What is sent differs from the configured bid, so the collateral is sized for what is sent.
-					minPayment, price = target, target
-					collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
-						return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
-					})
-				}
+			var target *big.Int
+			target, answer = considerAnswer(participation, new(big.Int).SetBytes(validatorAddress.Data()),
+				standing, passAnswering, state, loan, minPayment, formattedNextRoundSince)
+			if target.Cmp(minPayment) != 0 {
+				// What is sent differs from the configured bid, so the collateral is sized for what is sent.
+				minPayment = target
+				collateral, _ = SizeRequest(loan, minPayment, stake, seatFee, borrowerFee, func(s *big.Int) *big.Int {
+					return getMaxPunishment(api, ctx, mainchainInfo, treasuryAddress, s)
+				})
 			}
 		}
-	}
-	// A standing request is kept only while it is the bid this config makes AND its collateral still
-	// covers what the treasury checks: a higher punishment or more own stake needs a top-up. In seat mode
-	// that collateral is sized on the request's own stored pool floor, which the treasury keeps until the
-	// request is replaced: a pool floor that moved after a settlement is no reason to re-send.
-	standingCovered := func() bool {
-		need := collateral
-		if seat {
-			if SeatFloorFell(standing, seatTerms, requestLoanFee) {
-				log.Printf("   📉 The pool floor fell below the standing request's %v GRAM; sending it again at %v GRAM",
-					grams(standing.MinPayment), grams(seatTerms.Pool))
-				return false
+		price = minPayment
+		// A standing request is kept only while it is the bid this config makes AND its collateral still
+		// covers what the treasury checks: a higher punishment or more own stake needs a top-up.
+		if standing != nil && standing.Unchanged(loan, minPayment, rewardShare, maxStake) &&
+			standing.StakeAmount.Cmp(collateral) >= 0 {
+			if sent.round == nextRoundSince {
+				log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
+				sent = sendRecord{}
 			}
-			var ok bool
-			if need, ok = StandingSeatCollateral(seatIn, seatTerms, standing, price, collateral); !ok {
-				return false
-			}
+			log.Printf("   ⏩ Already participated in round %v", formattedNextRoundSince)
+			return recheck(wait)
 		}
-		return standing.StakeAmount.Cmp(need) >= 0
-	}
-	if standing != nil && ((seat && limits != nil && standing.UnchangedSeatLimits(loan, price, rewardShare,
-		configuredCap)) || (seat && limits == nil && standing.UnchangedSeat(loan, price, rewardShare, maxStake)) ||
-		(!seat && standing.Unchanged(loan, minPayment, rewardShare, maxStake))) &&
-		standingCovered() {
 		if sent.round == nextRoundSince {
-			log.Printf("   ✔️  The request sent for round %v is standing", formattedNextRoundSince)
-			sent = sendRecord{}
-		}
-		if seat && seatBid.Consent != "" {
-			// Nothing is sent, so this is a warning: the standing request's collateral can buy more seat fee
-			// than borrow.max_seat_fee allows.
-			log.Printf("   ⚠️  The standing request: %v", seatBid.Consent)
-		}
-		log.Printf("   ⏩ Already participated in round %v", formattedNextRoundSince)
-		return recheck(wait)
-	}
-	if seat && seatBid.Consent != "" {
-		return notSending(0, "⛔", seatBid.Consent)
-	}
-	if seat && seatBid.Lowering != "" {
-		log.Printf("   ⬇️  %v", seatBid.Lowering)
-	}
-	if sent.round == nextRoundSince {
-		// Our last send has not produced the bid it carried. Before calling it refused, make sure this
-		// view of the chain is later than the send: a lagging liteserver shows the round as it was
-		// before our message arrived, and re-sending on that would post a whole second collateral.
-		if sent.viewPrecedesSend(time.Now(), treasuryLastLT(api, ctx, mainchainInfo, treasuryAddress)) {
-			log.Printf("   🕐 Round %v does not show the request sent at %v yet; looking again in %v",
-				formattedNextRoundSince, sent.at.Format(TimeFormat), standingCheck)
-			return recheck(standingCheck)
-		}
-		if sent.exhausted() {
-			return notSending(wait, "❌", fmt.Sprintf("The treasury has not taken any of the %v requests sent "+
-				"for round %v; not sending again this round. Check the wallet's and the treasury's "+
-				"transactions%v", sent.attempts, formattedNextRoundSince, seatFeeNote(seatFee)))
-		}
-		log.Printf("   ❌ The request sent for round %v is not standing: the treasury refused it or it never "+
-			"left the wallet%v. Sending again (%v of %v)", formattedNextRoundSince, seatFeeNote(seatFee),
-			sent.attempts+1, maxSends)
-	} else if standing != nil && seat {
-		log.Printf("   ✏️  Updating last request to seat fee: %v GRAM, reward_share: %v, loan: %v, max_stake: %v",
-			tlb.FromNanoTON(price).String(), rewardShare, loan, maxStake)
-	} else if standing != nil {
-		log.Printf("   ✏️  Updating last request to min_payment: %v, reward_share: %v, loan: %v, max_stake: %v",
-			minPayment, rewardShare, loan, maxStake)
-	}
-
-	// The close is min(E, D), or D while the round has no request. With the loan size limits a send that
-	// lowers the loan or the seat fee per GRAM, against the standing request or our last send not yet in the
-	// view, also stops 15 minutes before D, where the treasury starts to refuse it.
-	deadline := auction.RequestDeadline()
-	lowersBid := false
-	if limits != nil && standing != nil {
-		lowersBid = LowersBid(loan, price, standing.LoanAmount, standing.SeatFee)
-	}
-	if limits != nil && !lowersBid && sent.round == nextRoundSince && sent.loan != nil &&
-		sent.viewPrecedesSend(time.Now(), treasuryLastLT(api, ctx, mainchainInfo, treasuryAddress)) {
-		lowersBid = LowersBid(loan, price, sent.loan, sent.minPayment)
-	}
-	if limits != nil && lowersBid {
-		deadline = SendDeadline(deadline, auction.ParticipateSince, true, true)
-	}
-	if newRules {
-		// Nothing is sent in the last 60 s before the deadline.
-		if _, ok := PlanSend(now, deadline); !ok {
-			if deadline != auction.RequestDeadline() {
-				return notSending(recheck(wait), "⏩", fmt.Sprintf("This request lowers the loan or the seat fee per "+
-					"GRAM, which the treasury refuses in the 15 minutes before %v; not sending",
-					time.Unix(int64(auction.ParticipateSince), 0).Format(TimeFormat)))
+			// Our last send has not produced the bid it carried. Before calling it refused, make sure this
+			// view of the chain is later than the send: a lagging liteserver shows the round as it was
+			// before our message arrived, and re-sending on that would post a whole second collateral.
+			if sent.viewPrecedesSend(time.Now(), treasuryLastLT(api, ctx, mainchainInfo, treasuryAddress)) {
+				log.Printf("   🕐 Round %v does not show the request sent at %v yet; looking again in %v",
+					formattedNextRoundSince, sent.at.Format(TimeFormat), standingCheck)
+				return recheck(standingCheck)
 			}
-			return notSending(recheck(wait), "⏩", fmt.Sprintf("Bidding for round %v closes at %v, too close to send",
-				formattedNextRoundSince, time.Unix(int64(auction.RequestDeadline()), 0).Format(TimeFormat)))
+			if sent.exhausted() {
+				return notSending(wait, "❌", refusedSends(formattedNextRoundSince, seatFee))
+			}
+			logSendingAgain(formattedNextRoundSince, seatFee)
+		} else if standing != nil {
+			log.Printf("   ✏️  Updating last request to min_payment: %v, reward_share: %v, loan: %v, max_stake: %v",
+				minPayment, rewardShare, loan, maxStake)
 		}
-	}
-	participateSince := getParticipateSince(api, ctx, mainchainInfo, treasuryAddress)
-	if left := time.Until(time.Unix(int64(participateSince), 0)); !newRules && left < sendMargin {
-		// request_loan refuses from participate_since on, even while the round is still open, and the
-		// refusal would look like a successful send from here. A send takes up to a couple of minutes
-		// between the engine, the wallet and delivery, and the host clock may be behind, so bidding stops
-		// short of the close.
-		return notSending(wait, "⏩", fmt.Sprintf("Bidding for round %v closes at %v, too close to send",
-			formattedNextRoundSince, time.Unix(int64(participateSince), 0).Format(TimeFormat)))
-	}
-	posted := big.NewInt(0)
-	if standing != nil {
-		posted = standing.StakeAmount
-	}
-	value := SendValue(collateral, requestLoanFee, posted)
 
-	// What the treasury will hold as stake_amount after this send: a replacement only tops up.
-	staked := collateral
-	if posted.Cmp(staked) > 0 {
-		staked = posted
-	}
-	held := new(big.Int).Add(staked, requestLoanFee)
-	// And one whose loan + collateral is below min_request_stake, the same way. staked, not held: the
-	// treasury keeps the request fee out of the collateral it checks.
-	if why := CheckRequestStakeFloorFor(seat, loan, staked, floors); why != "" {
-		return notSending(0, "⚠️ ", why)
-	}
-	// With the loan size limits: the minimum is on the loan alone, the stake ceiling on loan plus what the
-	// treasury will hold, and the signed factor may not be under the network's. The ceiling is checked before
-	// the cap so that a bid near it is never told to raise borrow.max_stake.
-	if why := limits.CheckMinLoan(loan); why != "" {
-		return notSending(0, "⚠️ ", why)
-	}
-	if why := limits.CheckFactor(maxFactor); why != "" {
-		return notSending(0, "⚠️ ", why)
-	}
-	var answerRoom *big.Int
-	if seat && answering.Respond {
-		answerRoom = new(big.Int).Sub(seatTerms.FCap, seatBid.F)
-	}
-	if why, _ := limits.CheckCeiling(loan, held, answerRoom); why != "" {
-		return notSending(0, "⚠️ ", why)
-	}
-	if !CapFits(maxStake, loan, held) {
-		return notSending(0, "⚠️ ", fmt.Sprintf("borrow.max_stake of %v GRAM is below the loan, the collateral "+
-			"and the request fee, %v GRAM; the treasury could refuse it. Raise it, or set it to 0 for no cap",
-			tlb.FromNanoTON(maxStake).String(), tlb.FromNanoTON(new(big.Int).Add(loan, held)).String()))
-	}
+		// The close is min(E, D), or D while the round has no request.
+		window = usualWindow(auction.RequestDeadline())
+		if newRules {
+			// Nothing is sent in the last 60 s before the deadline.
+			if _, ok := window.plan(now); !ok {
+				return notSending(recheck(wait), "⏩", fmt.Sprintf("Bidding for round %v closes at %v, too close to send",
+					formattedNextRoundSince, time.Unix(int64(auction.RequestDeadline()), 0).Format(TimeFormat)))
+			}
+		}
+		participateSince := getParticipateSince(api, ctx, mainchainInfo, treasuryAddress)
+		if left := time.Until(time.Unix(int64(participateSince), 0)); !newRules && left < sendMargin {
+			// request_loan refuses from participate_since on, even while the round is still open, and the
+			// refusal would look like a successful send from here. A send takes up to a couple of minutes
+			// between the engine, the wallet and delivery, and the host clock may be behind, so bidding stops
+			// short of the close.
+			return notSending(wait, "⏩", fmt.Sprintf("Bidding for round %v closes at %v, too close to send",
+				formattedNextRoundSince, time.Unix(int64(participateSince), 0).Format(TimeFormat)))
+		}
+		posted := big.NewInt(0)
+		if standing != nil {
+			posted = standing.StakeAmount
+		}
+		value = SendValue(collateral, requestLoanFee, posted)
 
-	// The value, and the wallet's own fees for sending it on top. The wallet sends with
-	// pay-gas-separately and ignore-errors, so a balance that covers the value but not the fees drops
-	// the message while the wallet's transaction still confirms.
-	need := new(big.Int).Add(value, walletHeadroom)
-	balance := loadBalance(w, mainchainInfo)
-	if balance.Cmp(need) < 0 {
-		return notSending(0, "⚠️ ", fmt.Sprintf("Low balance, need at least %v GRAM, but your wallet balance is %v GRAM",
-			tlb.FromNanoTON(need).String(), tlb.FromNanoTON(balance).String()))
+		// What the treasury will hold as stake_amount after this send: a replacement only tops up.
+		staked = collateral
+		if posted.Cmp(staked) > 0 {
+			staked = posted
+		}
+		held := new(big.Int).Add(staked, requestLoanFee)
+		// And one whose loan + collateral is below min_request_stake, the same way. staked, not held: the
+		// treasury keeps the request fee out of the collateral it checks.
+		if why := CheckRequestStakeFloor(loan, staked, floors); why != "" {
+			return notSending(0, "⚠️ ", why)
+		}
+		if !CapFits(maxStake, loan, held) {
+			return notSending(0, "⚠️ ", capTooLow(maxStake, loan, held))
+		}
+		if why := balanceTooLow(loadBalance(w, mainchainInfo), value); why != "" {
+			return notSending(0, "⚠️ ", why)
+		}
 	}
 
 	if DryRun && seat {
 		log.Printf("   🧪 Dry run: would request a loan of %v GRAM at seat fee %v GRAM, sending %v GRAM, "+
 			"for validation round %v", tlb.FromNanoTON(loan).String(), tlb.FromNanoTON(price).String(),
 			tlb.FromNanoTON(value).String(), formattedNextRoundSince)
-		for _, line := range describeSeatBid(seatIn, seatTerms, seatBid) {
+		for _, line := range describeSeatBid(plan.In, plan.Terms, plan.Bid) {
 			log.Printf("   🧪 %v", line)
 		}
 		log.Printf("   🧪 %v", describeCap(maxStake))
@@ -675,7 +609,7 @@ func RequestLoan() (wait time.Duration) {
 	// lends the loan, leftover included, so the rate is what this bid promises -- see "Pricing a bid"
 	// in the README.
 	if seat {
-		for _, line := range describeSeatBid(seatIn, seatTerms, seatBid) {
+		for _, line := range describeSeatBid(plan.In, plan.Terms, plan.Bid) {
 			log.Printf("   🏷  %v", line)
 		}
 	} else {
@@ -707,7 +641,7 @@ func RequestLoan() (wait time.Duration) {
 	// external message goes on the wire, so a wait that fails or times out cannot let a lagging view send
 	// the same answer again, or let max_responses be exceeded. A re-send of the same answer is not a
 	// further one.
-	recordSend := func() {
+	recordSend := func(validUntil, seqno uint32) {
 		if answer != nil {
 			state.recordAnswer(answer)
 			log.Printf("   📣 Answer %v of at most %v sent for round %v", state.answers, answering.MaxResponses,
@@ -715,30 +649,90 @@ func RequestLoan() (wait time.Duration) {
 		}
 		// Sent is not standing: the treasury may still refuse it. Look again shortly, while there is time
 		// to send again before bidding closes.
-		sent.record(nextRoundSince, price, staked, time.Now())
-		sent.loan = new(big.Int).Set(loan)
-		sent.poolFloor = nil
 		if seat {
-			sent.poolFloor = new(big.Int).Set(seatTerms.Pool)
+			sent.recordSeat(nextRoundSince, plan, validUntil, seqno, time.Now())
+		} else {
+			sent.record(nextRoundSince, price, staked, time.Now())
 		}
 	}
 
 	var tx *tlb.Transaction
 	if newRules {
-		tx = sendExpiringRequestLoan(api, w, message, deadline, recordSend)
+		tx = sendExpiringRequestLoan(api, w, message, window, seat, recordSend)
 		if tx == nil {
 			return notSending(recheck(wait), "⏩", fmt.Sprintf("Bidding for round %v closed while the request was "+
 				"prepared; not sending", formattedNextRoundSince))
 		}
 	} else {
 		tx = sendRequestLoan(w, message)
-		recordSend()
+		recordSend(0, 0)
 	}
 	sent.lt = tx.LT
 	log.Printf("   ✅ Sent a loan request for round %v; checking that it stands in %v", formattedNextRoundSince,
 		standingCheck)
 
 	return recheck(standingCheck)
+}
+
+// auctionTimes are the times of a round's seat auction as last read.
+type auctionTimes struct {
+	round     uint32
+	auction   AuctionClose
+	answering bool
+}
+
+// knownAuction is kept between passes, because a pass can fail before it has read any time, and must still be
+// tried again early enough for the last moments a request can be sent.
+var knownAuction auctionTimes
+
+// forgetOtherRounds drops the known times unless they are this round's.
+func forgetOtherRounds(round uint32) {
+	if knownAuction.round != round {
+		knownAuction = auctionTimes{}
+	}
+}
+
+// retry is how soon to try again after a pass that failed. The times are those of the round the pass is about:
+// until its participate_since no other round is bid on. From then on, and with nothing known, it is a minute.
+func (k auctionTimes) retry(now time.Time, last sendRecord) time.Duration {
+	if now.Unix() >= int64(k.auction.ParticipateSince) {
+		return time.Minute
+	}
+	return seatRecheck(0, now, k.round, k.auction, k.answering, last)
+}
+
+// seatRecheck is how soon to look again in a seat auction: base (0 for a minute), or sooner on the answer
+// schedule while answering, and sooner to see whether a send that has not shown expired.
+func seatRecheck(base time.Duration, now time.Time, round uint32, auction AuctionClose, answering bool,
+	last sendRecord) time.Duration {
+	if base == 0 {
+		base = time.Minute
+	}
+	unix := uint32(now.Unix())
+	if answering {
+		if p := SeatPollInterval(unix, auction.RequestDeadline(), auction.ParticipateSince); p > 0 {
+			base = min(base, p)
+		}
+	}
+	if last.round == round {
+		if p := last.nextLook(unix); p > 0 {
+			base = min(base, p)
+		}
+	}
+	return base
+}
+
+// refusedSends is why a round that has had all its sends gets no more.
+func refusedSends(formattedRound string, seatFee *big.Int) string {
+	return fmt.Sprintf("The treasury has not taken any of the %v requests sent "+
+		"for round %v; not sending again this round. Check the wallet's and the treasury's "+
+		"transactions%v", sent.attempts, formattedRound, seatFeeNote(seatFee))
+}
+
+func logSendingAgain(formattedRound string, seatFee *big.Int) {
+	log.Printf("   ❌ The request sent for round %v is not standing: the treasury refused it or it never "+
+		"left the wallet%v. Sending again (%v of %v)", formattedRound, seatFeeNote(seatFee),
+		sent.attempts+1, maxSends)
 }
 
 // standingCheck is how soon after a send the round's requests are read to confirm the request landed.
@@ -762,11 +756,17 @@ type sendRecord struct {
 	minPayment *big.Int
 	// collateral is the stake amount the treasury holds for our request once that send lands.
 	collateral *big.Int
-	// loan is the loan that send carried, for the last window's rule against lowering.
-	loan *big.Int
+	// loan and maxStake are the loan and the cap that send carried. The configured ones may differ: an answer keeps
+	// those of the standing request while a change waits.
+	loan, maxStake *big.Int
+	// validUntil and seqno are what its wallet message was signed with, 0 when that is not known.
+	validUntil, seqno uint32
 	// poolFloor is the pool floor (min_payment) the treasury stores for a seat mode send, nil in old mode. A
 	// view that still shows a higher stored floor has not seen a resend made because the floor fell.
 	poolFloor *big.Int
+	// newTerms is true for a seat mode send whose loan or seat fee is not that of the request it replaced, or that
+	// replaced none, unless it repeats our last send.
+	newTerms bool
 	// lt is the wallet transaction that sent it. The treasury processes the message after it, so a
 	// view in which the treasury's last transaction is no later than this has not seen it yet.
 	lt uint64
@@ -794,6 +794,18 @@ func (s *sendRecord) record(round uint32, minPayment, collateral *big.Int, at ti
 	s.lt = 0
 }
 
+// recordSeat is record for a seat request, with what it carried and what its wallet message was signed with.
+func (s *sendRecord) recordSeat(round uint32, plan SeatPlan, validUntil, seqno uint32, at time.Time) {
+	// Asked before record overwrites the last send. A repeat of one that has not shown carries no new terms: the
+	// first copy may land without it, and only the pool floor tells the two apart.
+	repeat := s.round == round && s.carried(plan.In.Loan, plan.Bid.F)
+	s.record(round, plan.Bid.F, plan.Staked, at)
+	s.loan, s.maxStake, s.poolFloor = plan.In.Loan, plan.In.MaxStake, plan.Terms.Pool
+	s.newTerms = !repeat && (plan.Replaces == nil || plan.Replaces.LoanAmount.Cmp(plan.In.Loan) != 0 ||
+		plan.Replaces.SeatFee.Cmp(plan.Bid.F) != 0)
+	s.validUntil, s.seqno = validUntil, seqno
+}
+
 // settle reports whether the view shows our last send standing: a request of ours at no lower
 // price than that send, or at the same price with at least its collateral, for the loan and the other
 // terms we send. It is standing even when another request outranks it, and then it is not a refused
@@ -814,25 +826,126 @@ func (s sendRecord) settle(round uint32, standing *Request, loan *big.Int, rewar
 	return false
 }
 
-// settleSeat is settle for the seat fee auction: the request standing is at no lower seat fee than that
-// send, or at the same fee with at least its collateral. The stored MinPayment is the treasury's pool
-// floor and is not compared.
-func (s sendRecord) settleSeat(round uint32, standing *Request, loan *big.Int, rewardShare uint16,
-	maxStake *big.Int) bool {
-	if standing == nil {
+// landed reports whether the view shows our last send in the seat fee auction: a request of ours with the loan
+// and the cap that send carried, never the configured ones, at its seat fee with at least its collateral. With the
+// loan size limits the cap is compared as CapStands does, because the treasury may store a raised one. Without
+// them it must be the same: a cap that was lowered is a change that has to be seen. A request at a higher seat fee
+// for the same loan counts too: the treasury does not take a lower rate after it, so there is nothing to wait
+// for.
+func (s sendRecord) landed(round uint32, standing *Request, rewardShare uint16, limits bool) bool {
+	if standing == nil || s.loan == nil || s.maxStake == nil {
 		return false
 	}
-	return s.settleSeatWith(round, standing, standing.UnchangedSeat(loan, standing.SeatFee, rewardShare, maxStake))
+	unchanged := standing.UnchangedSeat(s.loan, standing.SeatFee, rewardShare, s.maxStake)
+	if limits {
+		unchanged = standing.UnchangedSeatLimits(s.loan, standing.SeatFee, rewardShare, s.maxStake)
+	}
+	return s.settleSeatWith(round, standing, unchanged)
 }
 
-// settleSeatLimits is settleSeat against a treasury with the loan size limits: the cap is compared on the
-// configured cap c, as UnchangedSeatLimits does.
-func (s sendRecord) settleSeatLimits(round uint32, standing *Request, loan *big.Int, rewardShare uint16,
-	c *big.Int) bool {
-	if standing == nil {
-		return false
+// carried reports whether our last send had this loan and seat fee.
+func (s sendRecord) carried(loan, seatFee *big.Int) bool {
+	return s.loan != nil && s.minPayment != nil && s.loan.Cmp(loan) == 0 && s.minPayment.Cmp(seatFee) == 0
+}
+
+// expiry is the valid_until of our last send. When it is not known it is the latest one a message sent then
+// could have.
+func (s sendRecord) expiry() uint32 {
+	if s.validUntil != 0 {
+		return s.validUntil
 	}
-	return s.settleSeatWith(round, standing, standing.UnchangedSeatLimits(loan, standing.SeatFee, rewardShare, c))
+	return uint32(s.at.Add(messageTTL).Unix())
+}
+
+// walletView is what the block of a pass says about our wallet: the block's own time, 0 when it could not be
+// read, and the wallet's seqno, when seqnoRead.
+type walletView struct {
+	blockTime uint32
+	seqno     uint32
+	seqnoRead bool
+}
+
+// neverAccepted reports whether a block shows that the wallet never took our last send, and can no longer take
+// it: the block's own time is past the message's expiry, with room for the wallet's shard to lag the masterchain,
+// and the wallet's seqno in it is still the one the message was signed with.
+func (s sendRecord) neverAccepted(v walletView) bool {
+	return s.validUntil != 0 && v.seqnoRead && v.seqno <= s.seqno &&
+		v.blockTime >= s.validUntil+uint32(blockPastExpiry/time.Second)
+}
+
+// nextLook is how soon a pass must look for our last send: 8 s after its expiry, then every few seconds until it
+// is given up, because the block of a pass may still be too old to tell. A send is given up on the block's time,
+// which is behind our clock, so the looks go on for blockLag more. 0 when it needs no look of its own.
+func (s sendRecord) nextLook(now uint32) time.Duration {
+	expiry := s.expiry()
+	if look := expiry + uint32(unshownPoll/time.Second); now < look {
+		return time.Duration(look-now) * time.Second
+	}
+	if end := expiry + uint32((unshownGrace+blockLag)/time.Second); now < end {
+		return min(time.Duration(end-now)*time.Second, unshownRepeat)
+	}
+	return 0
+}
+
+// unshownSend is what is known about a send of this round that the view does not show.
+type unshownSend struct {
+	Exists bool
+	// InFlight is true while it may still land.
+	InFlight bool
+	// TooSoon is true while its absence proves nothing, so that not even the same request is sent again.
+	TooSoon bool
+	// OldView is true when the view is older than the wallet transaction that sent it.
+	OldView bool
+}
+
+// unshown says what is known at now about our last send, which the view does not show. wallet reads the chain,
+// so it is asked only once the send has expired by our own clock.
+func (s sendRecord) unshown(now time.Time, treasuryLT uint64, wallet func() walletView) unshownSend {
+	u := unshownSend{Exists: true, InFlight: true, TooSoon: s.viewPrecedesSend(now, treasuryLT),
+		OldView: treasuryLT <= s.lt}
+	unix, expiry := uint32(now.Unix()), s.expiry()
+	if unix < expiry+uint32(blockPastExpiry/time.Second) {
+		return u
+	}
+	givenUp := expiry + uint32(unshownGrace/time.Second)
+	if v := wallet(); v.blockTime != 0 {
+		// The time of the block, not ours: a view that lags may not show a request that did land.
+		u.InFlight = v.blockTime < givenUp && !s.neverAccepted(v)
+	} else {
+		u.InFlight = unix < givenUp || now.Sub(s.at) < standingCheck
+	}
+	return u
+}
+
+// loadWalletView reads a walletView. A failed read proves nothing, so the send is then waited for until its
+// time is up.
+func loadWalletView(api ton.APIClientWrapped, ctx context.Context, mainchainInfo *ton.BlockIDExt,
+	walletAddress *address.Address) (v walletView) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	header, err := api.GetBlockHeader(ctx, mainchainInfo)
+	if err != nil {
+		log.Printf("   ⚠️  Could not read the block's time (%v); waiting for the last request to expire", err)
+		return v
+	}
+	v.blockTime = header.GenUtime
+	res, err := api.RunGetMethod(ctx, mainchainInfo, walletAddress, "seqno")
+	var exit ton.ContractExecError
+	switch {
+	case errors.As(err, &exit) && exit.Code == ton.ErrCodeContractNotInitialized:
+		// A wallet that has never sent anything is at seqno 0.
+		v.seqnoRead = true
+	case err != nil:
+		log.Printf("   ⚠️  Could not read the wallet's seqno (%v); waiting for the last request to expire", err)
+	default:
+		n, err := res.Int(0)
+		if err != nil || !n.IsUint64() {
+			log.Printf("   ⚠️  Could not read the wallet's seqno (%v); waiting for the last request to expire", err)
+			return v
+		}
+		v.seqno, v.seqnoRead = uint32(n.Uint64()), true
+	}
+	return v
 }
 
 func (s sendRecord) settleSeatWith(round uint32, standing *Request, unchanged bool) bool {
@@ -840,8 +953,9 @@ func (s sendRecord) settleSeatWith(round uint32, standing *Request, unchanged bo
 		return false
 	}
 	// A resend made because the floor fell carries the same fee and no more collateral, so the old request
-	// would pass the checks below. Its higher stored floor shows the view has not seen the resend yet.
-	if s.poolFloor != nil && standing.MinPayment.Cmp(s.poolFloor) > 0 {
+	// would pass the checks below. Its higher stored floor shows the view has not seen the resend yet. A send with
+	// a new loan or seat fee shows by those, and may have landed after the floor rose.
+	if s.poolFloor != nil && !s.newTerms && standing.MinPayment.Cmp(s.poolFloor) > 0 {
 		return false
 	}
 	switch standing.SeatFee.Cmp(s.minPayment) {
@@ -1773,16 +1887,18 @@ func recountAnswers(load func() ([]*big.Int, error)) (int, bool) {
 	return countAnswers(sends), true
 }
 
-// sendExpiringRequestLoan sends a request with a valid_until no later than deadline - 5 s, measured on
+// sendExpiringRequestLoan sends a request with a valid_until no later than the window's, measured on
 // the message as signed: the wallet stamps now + TTL after its own liteserver reads, so the signed value
 // is read back and the message rebuilt with a smaller TTL if it is too late. It returns nil when the
-// close has come too near to send.
+// close has come too near to send. beforeSend gets the valid_until and the seqno the message was signed with.
+// With untilExpiry the wait for the transaction ends 5 s after the message expires, since it cannot come any
+// more, in time for the pass that looks what became of it.
 func sendExpiringRequestLoan(api ton.APIClientWrapped, w *wallet.Wallet, message *wallet.Message,
-	deadline uint32, beforeSend func()) *tlb.Transaction {
+	window sendWindow, untilExpiry bool, beforeSend func(validUntil, seqno uint32)) *tlb.Transaction {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	ext, err := buildExpiring(deadline, func() uint32 { return uint32(time.Now().Unix()) },
+	ext, err := buildExpiring(window, func() uint32 { return uint32(time.Now().Unix()) },
 		func(ttl uint32) error { return SetMessageTTL(w, ttl) },
 		func() (*tlb.ExternalMessage, error) { return w.BuildExternalMessage(ctx, message) },
 		func(body *cell.Cell) (uint32, error) { return MessageValidUntil(w.GetSpec(), body) })
@@ -1792,7 +1908,16 @@ func sendExpiringRequestLoan(api ton.APIClientWrapped, w *wallet.Wallet, message
 	if err != nil {
 		panic(fmt.Sprintf("Error in building loan request: %v", err))
 	}
-	beforeSend()
+	validUntil, seqno, err := signedExpiry(w.GetSpec(), ext.Body)
+	if err != nil {
+		panic(fmt.Sprintf("Error in reading the signed loan request: %v", err))
+	}
+	beforeSend(validUntil, seqno)
+	if untilExpiry {
+		var cancelWait context.CancelFunc
+		ctx, cancelWait = context.WithDeadline(ctx, time.Unix(int64(validUntil), 0).Add(blockPastExpiry))
+		defer cancelWait()
+	}
 	tx, _, _, err := api.SendExternalMessageWaitTransaction(ctx, ext)
 	if err != nil {
 		panic(fmt.Sprintf("Error in sending loan request: %v", err))

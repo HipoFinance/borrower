@@ -180,7 +180,7 @@ func TestBuildExpiringKeepsTheSignedExpiryBeforeTheClose(t *testing.T) {
 		now := uint32(c - 400)
 		var ttl uint32
 		builds := 0
-		ext, err := buildExpiring(c, func() uint32 { return now },
+		ext, err := buildExpiring(usualWindow(c), func() uint32 { return now },
 			func(v uint32) error { ttl = v; return nil },
 			func() (*tlb.ExternalMessage, error) {
 				builds++
@@ -199,7 +199,7 @@ func TestBuildExpiringKeepsTheSignedExpiryBeforeTheClose(t *testing.T) {
 	}
 	// A build that is slow enough to cross the cut-off is refused, not sent.
 	late := uint32(c - 200)
-	_, err0 := buildExpiring(c, func() uint32 { return late }, func(uint32) error { return nil },
+	_, err0 := buildExpiring(usualWindow(c), func() uint32 { return late }, func(uint32) error { return nil },
 		func() (*tlb.ExternalMessage, error) {
 			late = c - 59
 			return &tlb.ExternalMessage{Body: (&ext0{c - 100}).msgBody()}, nil
@@ -210,7 +210,7 @@ func TestBuildExpiringKeepsTheSignedExpiryBeforeTheClose(t *testing.T) {
 	}
 	// Close to the cut-off the message is refused, not sent.
 	now := uint32(c - 60)
-	_, err := buildExpiring(c, func() uint32 { return now }, func(uint32) error { return nil },
+	_, err := buildExpiring(usualWindow(c), func() uint32 { return now }, func(uint32) error { return nil },
 		func() (*tlb.ExternalMessage, error) { t.Fatal("built at the cut-off"); return nil, nil },
 		func(*cell.Cell) (uint32, error) { return 0, nil })
 	if !errors.Is(err, errTooLate) {

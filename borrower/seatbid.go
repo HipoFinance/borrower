@@ -18,9 +18,6 @@ type SeatInputs struct {
 	MaxStake *big.Int
 	// Posted is the collateral of our standing request, 0 when there is none.
 	Posted *big.Int
-	// Standing is our standing request, nil when there is none. A re-send that lowers the rate is judged
-	// against what that request can pay, on its own fields.
-	Standing *Request
 	// Slack is what the attached request fee exceeds the treasury's request_loan_fee read by. The
 	// treasury keeps the fee itself, so the slack stays as collateral.
 	Slack *big.Int
@@ -37,6 +34,9 @@ type SeatInputs struct {
 	// Limits is true against a treasury with the loan size limits, where the top-up pays no seat fee and no
 	// consent to it is asked.
 	Limits bool
+	// LastMinutes is true when a change can no longer land before the last 15 minutes before the close, so that an
+	// answer must raise the standing rate by the step.
+	LastMinutes bool
 }
 
 // SeatTerms are the parts of a seat bid that do not depend on the fee actually sent.
@@ -49,6 +49,8 @@ type SeatTerms struct {
 	Lifted bool
 	// Pool is m, the pool floor of the loan, and Burn b.
 	Pool, Burn *big.Int
+	// LastMinutes is SeatInputs.LastMinutes.
+	LastMinutes bool
 }
 
 // PlanSeatTerms works out the fee and the pool floor of the configured bid, and refuses, with the
@@ -83,6 +85,7 @@ func PlanSeatTerms(in SeatInputs) (SeatTerms, string) {
 		return t, "A seat fee of 1/256 per GRAM lent or more is refused by the treasury. Lower borrow.seat_rate " +
 			"and borrow.max_seat_rate, or raise borrow.loan"
 	}
+	t.LastMinutes = in.LastMinutes
 	t.Pool = PoolFloorFor(in.RPool, in.Loan)
 	t.Burn = new(big.Int)
 	if in.BorrowerFee > 0 {
@@ -105,9 +108,6 @@ type SeatBid struct {
 	TopUp, FeeWithTopUp *big.Int
 	// Consent is why the top-up is not agreed to, "" when it is, or when no top-up can be bought.
 	Consent string
-	// Lowering is a line to log when the bid lowers the standing request's fee and so is sent although its
-	// top-up fee is above max_seat_fee: it strictly reduces what the operator can pay.
-	Lowering string
 }
 
 // SizeSeatBid sizes the collateral of a bid of fee F, the top-up it can take, and checks the operator's
@@ -145,25 +145,6 @@ func SizeSeatBid(in SeatInputs, t SeatTerms, fee *big.Int) SeatBid {
 	if b.FeeWithTopUp != nil && b.FeeWithTopUp.Cmp(in.MaxSeatFee) <= 0 {
 		return b
 	}
-	if st := in.Standing; st != nil && b.FeeWithTopUp != nil &&
-		new(big.Int).Mul(fee, st.LoanAmount).Cmp(new(big.Int).Mul(st.SeatFee, in.Loan)) < 0 {
-		// Lowering the rate of the standing request: allowed when it strictly lowers the most that request can
-		// pay, whatever max_seat_fee says, because leaving the standing one in place is worse. The standing
-		// request is measured on its own loan, cap, pool floor, fee and burn floor, with the collateral posted.
-		burn := new(big.Int)
-		if st.BorrowerFee > 0 {
-			burn.Set(minBurn)
-		}
-		room := TopUpRoom(st.LoanAmount, in.Posted, in.Posted, st.MaxStake, st.MinPayment, st.SeatFee, burn,
-			in.Flat, in.Prop)
-		standingMax := SeatFeeWithTopUp(st.SeatFee, st.LoanAmount, room)
-		if standingMax == nil || b.FeeWithTopUp.Cmp(standingMax) < 0 {
-			b.Lowering = fmt.Sprintf("Lowering the seat fee to %v GRAM: the most it can pay with top-up, %v GRAM, is "+
-				"below the %v GRAM the standing request can pay", tlb.FromNanoTON(fee).String(),
-				grams(b.FeeWithTopUp), grams(standingMax))
-			return b
-		}
-	}
 	what := "Own stake and topup_headroom"
 	if !buys {
 		what = fmt.Sprintf("The collateral already posted for this round (%v GRAM, more than this bid needs)",
@@ -181,8 +162,9 @@ func SizeSeatBid(in SeatInputs, t SeatTerms, fee *big.Int) SeatBid {
 // and nine tenths of the stored min_payment, so the lower floor saves money only in a round that earns more than
 // a tenth below the old rate, or for a loan that is not elected; then a 10% fall saves tens of GRAM per million
 // lent. Otherwise the resend costs one request fee. The owner keeps it as insurance (2026-12-22). A fall smaller
-// than the fee (a rounding step when the higher measured rate rolls off) is never resent. A floor that rose is no reason to resend: the stored, lower min_payment is kept
-// (StandingSeatCollateral).
+// than the fee (a rounding step when the higher measured rate rolls off) is never resent. A floor that rose is no
+// reason to resend: the stored, lower min_payment is kept (StandingSeatCollateral). The resend keeps the rate,
+// so it goes out only while it can land before the last 15 minutes before the close (changeWindow).
 func SeatFloorFell(standing *Request, t SeatTerms, requestFee *big.Int) bool {
 	saving := new(big.Int).Sub(standing.MinPayment, t.Pool)
 	return saving.Sign() > 0 && saving.Cmp(requestFee) >= 0
@@ -216,24 +198,58 @@ func grams(v *big.Int) string {
 	return tlb.FromNanoTON(v).String()
 }
 
+// changedSeatFee is the seat fee the configured bid sends to replace a standing request, on a loan that may
+// differ. The treasury refuses a lower rate, so it is the configured fee or the standing rate, whichever is
+// higher. When the config is a whole step or more above the standing rate the fee is a whole step up at least, so
+// that rounding cannot leave it a nanoGRAM short of what the last 15 minutes before the close ask for.
+func changedSeatFee(standing *Request, loan, configured *big.Int) *big.Int {
+	if standing.LoanAmount.Sign() <= 0 {
+		return configured
+	}
+	fee := configured
+	if kept := KeptSeatFee(standing.SeatFee, standing.LoanAmount, loan); kept.Cmp(fee) > 0 {
+		fee = kept
+	}
+	step := new(big.Int).Add(RateOf(standing.SeatFee, standing.LoanAmount), lastMinutesRaise)
+	configuredRate := RateOf(configured, loan)
+	if configuredRate.Cmp(step) < 0 {
+		return fee
+	}
+	raised := RaisedSeatFee(standing.SeatFee, standing.LoanAmount, loan)
+	if raised.Cmp(fee) > 0 && RateOf(raised, loan).Cmp(configuredRate) <= 0 {
+		fee = raised
+	}
+	return fee
+}
+
+// keptRateNote is the line that says why the standing request keeps a rate the config no longer asks for, "" when
+// the config does not ask for less. configured is the rate this config bids and maxRate its max_seat_rate.
+func keptRateNote(standing *Request, configured, maxRate *big.Int) string {
+	if standing.LoanAmount.Sign() <= 0 {
+		return ""
+	}
+	rate := RateOf(standing.SeatFee, standing.LoanAmount)
+	if rate.Cmp(maxRate) > 0 {
+		return fmt.Sprintf("The standing request's rate of %v GRAM per 1,000,000 lent is above borrow.max_seat_rate "+
+			"(%v). A rate cannot be lowered while a request stands, so it stays as it is for this round and no "+
+			"change to it is sent. borrow.max_seat_rate counts from the next round", RateString(rate),
+			RateString(maxRate))
+	}
+	if rate.Cmp(configured) > 0 {
+		return fmt.Sprintf("The standing request's rate of %v GRAM per 1,000,000 lent is above the configured %v. A "+
+			"rate cannot be lowered while a request stands, so it stays for this round. The configured rate "+
+			"counts from the next round", RateString(rate), RateString(configured))
+	}
+	return ""
+}
+
 // considerSeatAnswer decides the seat fee to send for a standing request. It is the larger of the
-// configured bid and the standing fee (an answer never lowers it), capped at max_seat_rate's fee, unless
+// configured bid and the standing rate (changedSeatFee: a change never lowers it), unless
 // another request outranks ours and the cap can beat one, in which case it is the answer, which is also
-// returned.
+// returned. The standing rate may be above max_seat_rate, which the caller checks; an answer never is.
 func considerSeatAnswer(participation *Participation, ourAddress *big.Int, standing *Request, answering Answering,
 	state *roundState, loan *big.Int, t SeatTerms, step *big.Int, formattedRound string) (*big.Int, *big.Int) {
-	target := t.FBid
-	// The standing fee is compared as a rate: scaled to this loan, rounded up, since the loan may differ.
-	scaled := standing.SeatFee
-	if standing.LoanAmount.Cmp(loan) != 0 && standing.LoanAmount.Sign() > 0 {
-		scaled = ceilMulDiv(standing.SeatFee, loan, standing.LoanAmount)
-	}
-	if scaled.Cmp(target) > 0 {
-		target = scaled
-	}
-	if target.Cmp(t.FCap) > 0 {
-		target = t.FCap
-	}
+	target := changedSeatFee(standing, loan, t.FBid)
 	if !answering.Respond || participation.Requests == nil {
 		return target, nil
 	}
@@ -255,14 +271,30 @@ func considerSeatAnswer(participation *Participation, ourAddress *big.Int, stand
 	if len(outranking) == 0 {
 		return target, nil
 	}
-	f1 := SeatAnswer(target, loan, t.FMin, t.FCap, step, state.answers, outranking)
+	least, ceiling := t.FMin, t.FCap
+	if t.LastMinutes && standing.LoanAmount.Sign() > 0 {
+		if raised := RaisedSeatFee(standing.SeatFee, standing.LoanAmount, loan); raised.Cmp(least) > 0 {
+			least = raised
+		}
+		// The rounding of a whole step may add a nanoGRAM over the cap's fee. The rate is then still the cap's.
+		if least.Cmp(ceiling) > 0 && RateOf(least, loan).Cmp(RateOf(ceiling, loan)) <= 0 {
+			ceiling = least
+		}
+	}
+	f1 := SeatAnswer(target, loan, least, ceiling, step, state.answers, outranking)
 	if state.lastAnswer != nil && state.answers > 0 {
 		// The same answer again is a re-send, not a further one: the step doubles with each answer sent, so
 		// the answer that was last sent is the one computed with one answer fewer.
-		if prev := SeatAnswer(target, loan, t.FMin, t.FCap, step, state.answers-1, outranking); prev != nil &&
+		if prev := SeatAnswer(target, loan, least, ceiling, step, state.answers-1, outranking); prev != nil &&
 			prev.Cmp(state.lastAnswer) == 0 {
 			f1 = prev
 		}
+	}
+	if f1 == nil && t.LastMinutes {
+		log.Printf("   🏁 Outranked in round %v by %v request(s). In the last 15 minutes an answer must raise the rate by "+
+			"at least 1 GRAM per 1,000,000 lent, and with the cap of %v none can beat one of them",
+			formattedRound, len(outranking), RateOfCap(t.FCap, loan))
+		return target, nil
 	}
 	if f1 == nil {
 		log.Printf("   🏁 Outranked in round %v by %v request(s), none the cap of %v GRAM per 1,000,000 lent can beat",

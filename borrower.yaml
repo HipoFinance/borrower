@@ -49,11 +49,15 @@ borrow:
     # decimals, no sign, no exponent, below 3906.25.
     #
     # The rate to bid: "min" bids the treasury's minimum rate. A number bids that rate, or the minimum
-    # when the treasury raises it above the number, while max_seat_rate covers it.
+    # when the treasury raises it above the number, while max_seat_rate covers it. A lowered rate counts
+    # from the next round: a request that already stands keeps its rate, because the treasury's next release
+    # refuses a lower one. A changed loan or max_stake is sent at the rate the request has, up to about 16
+    # minutes before the close.
     # seat_rate: min # min | a rate
 
     # The most seat fee per 1,000,000 GRAM lent you agree to pay. No default: nothing is sent until it
-    # is set, and no bid or answer is ever above it.
+    # is set, and no new bid or answer is ever above it. Set it before the round starts: lowering it does not
+    # lower a request that already stands, it only stops further answers and changes in that round.
     # max_seat_rate: "60" # a rate
 
     # The most pool floor per 1,000,000 GRAM lent you agree to pay. While the treasury's rate is above
@@ -61,7 +65,9 @@ borrow:
     # (about 617 at the release) and moves after each settlement; the default is a backstop above that.
     # max_pool_floor_rate: "1250" # a rate
 
-    # The first step of an answer, in the same unit. Each later answer in a round doubles it.
+    # The first step of an answer, in the same unit. Each later answer in a round doubles it. In the last 15
+    # minutes before the close an answer goes up by at least 1 whatever is set here, because the treasury's next
+    # release refuses less, and none is sent when max_seat_rate leaves no room for it.
     # answer_step: "1" # a rate
 
     # Extra collateral that buys top-up, which pays the seat fee and the pool floor as well. Default 0.
@@ -91,7 +97,8 @@ borrow:
     # (In the seat fee auction the ceiling is max_seat_rate.)
     # Answer outbids under the treasury's soft close (see "The soft close and answering outbids" in the
     # README). When another request ranks above yours, the borrower replaces yours with one just above
-    # it, up to max_min_payment, and costs another request fee each time.
+    # it, up to max_min_payment. Each answer costs another request fee, about 0.73 GRAM. From the treasury's
+    # next release it costs about 0.02 GRAM, plus a share of the request fee when it moves the close later.
     respond: no # yes | no
 
     # Before the seat fee auction only: the most min_payment the borrower will raise to, as an amount for `loan`. It caps what is promised,

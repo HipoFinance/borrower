@@ -22,10 +22,6 @@ const (
 	maxStakeLimitIndex = 30
 )
 
-// lastWindow is how long before participate_since a request that lowers the loan or the seat fee per GRAM
-// is refused by the treasury.
-const lastWindow = 900
-
 // LimitsModeOf is true from 39 values on. Below that the borrower behaves as v3.0.0.
 func LimitsModeOf(n int) bool { return n >= limitsLength }
 
@@ -135,30 +131,4 @@ func (l *SizeLimits) CheckFactor(maxFactor uint32) string {
 	return fmt.Sprintf("borrow.max_factor_ratio of %v is below the network's max_stake_factor of %v; the "+
 		"treasury refuses a stake signed with a lower factor. Set borrow.max_factor_ratio to 0",
 		FactorRatio(maxFactor), FactorRatio(l.Factor))
-}
-
-// LowersBid reports whether a send lowers the loan, or the exact rate (the contract's own test, never the
-// rounded rate: newFee x oldLoan < oldFee x newLoan), against one earlier request. A nil earlier fee or loan
-// is nothing to lower.
-func LowersBid(newLoan, newFee, oldLoan, oldFee *big.Int) bool {
-	if oldLoan == nil {
-		return false
-	}
-	if newLoan.Cmp(oldLoan) < 0 {
-		return true
-	}
-	if oldFee == nil {
-		return false
-	}
-	return new(big.Int).Mul(newFee, oldLoan).Cmp(new(big.Int).Mul(oldFee, newLoan)) < 0
-}
-
-// SendDeadline is the deadline a send is planned against: the close, and for a send that lowers the bid in
-// limits mode also participate_since - 900 s, the start of the window in which the treasury refuses it. It
-// goes through PlanSend, so the message expires by that deadline - 5 s and none is sent in its last 60 s.
-func SendDeadline(close, participateSince uint32, limits, lowers bool) uint32 {
-	if limits && lowers && participateSince > lastWindow && participateSince-lastWindow < close {
-		return participateSince - lastWindow
-	}
-	return close
 }

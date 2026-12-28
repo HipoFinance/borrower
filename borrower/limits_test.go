@@ -134,7 +134,11 @@ func TestCapStoredAsCeiling(t *testing.T) {
 		r := LoadRequest(seatRequestFull(fee, loan, pool, gram(t, "900"), gram(t, stored)))
 		return &r
 	}
-	rec := sendRecord{round: 1, attempts: 1, minPayment: fee, collateral: gram(t, "900")}
+	// A send that carried a cap, as the settle check sees it.
+	carrying := func(cap string) sendRecord {
+		return sendRecord{round: 1, attempts: 1, minPayment: fee, collateral: gram(t, "900"), loan: loan,
+			maxStake: gram(t, cap)}
+	}
 	for _, c := range []struct{ stored, configured string }{
 		{"2500000", "2000000"}, // stored before the upgrade, raised to the old floor
 		{"2600000", "2600000"},
@@ -149,8 +153,8 @@ func TestCapStoredAsCeiling(t *testing.T) {
 			if !r.UnchangedSeatLimits(loan, fee, 100, gram(t, c.configured)) {
 				t.Errorf("stored %v, c %v at T %v: UnchangedSeat read it as changed", c.stored, c.configured, tlbString(ceiling))
 			}
-			if !rec.settleSeatLimits(1, r, loan, 100, gram(t, c.configured)) {
-				t.Errorf("stored %v, c %v at T %v: settleSeat did not settle", c.stored, c.configured, tlbString(ceiling))
+			if !carrying(c.configured).landed(1, r, 100, true) {
+				t.Errorf("stored %v, c %v at T %v: the send did not settle", c.stored, c.configured, tlbString(ceiling))
 			}
 		}
 	}
@@ -162,7 +166,7 @@ func TestCapStoredAsCeiling(t *testing.T) {
 		if r.UnchangedSeatLimits(loan, fee, 100, gram(t, c.configured)) {
 			t.Errorf("stored %v, c %v: read as unchanged", c.stored, c.configured)
 		}
-		if rec.settleSeatLimits(1, r, loan, 100, gram(t, c.configured)) {
+		if carrying(c.configured).landed(1, r, 100, true) {
 			t.Errorf("stored %v, c %v: settled", c.stored, c.configured)
 		}
 	}
@@ -296,7 +300,7 @@ func TestNoConsentOnTopUp(t *testing.T) {
 	// In limits mode it is sent, and a loan pays at most F.
 	in.Limits = true
 	b := SizeSeatBid(in, terms, terms.FBid)
-	if !b.OK || b.Consent != "" || b.Lowering != "" {
+	if !b.OK || b.Consent != "" {
 		t.Fatalf("limits mode: %+v", b)
 	}
 	if b.FeeWithTopUp.Cmp(terms.FBid) != 0 {
@@ -308,77 +312,5 @@ func TestNoConsentOnTopUp(t *testing.T) {
 	}
 	if SeatFeeWithTopUp(terms.FBid, in.Loan, nil) != nil {
 		t.Error("v3.0.0 reading changed")
-	}
-}
-
-func TestNoLoweringInLastWindow(t *testing.T) {
-	const d = uint32(1_800_000_000)
-	at := func(now, deadline uint32) (uint32, bool) { return PlanSend(now, deadline) }
-	lowerLoan := LowersBid(gram(t, "700000"), gram(t, "35"), gram(t, "710000"), gram(t, "35.5"))
-
-	// Close extended to D: a lowering is held from D - 960 on.
-	if !lowerLoan {
-		t.Fatal("a lower loan was not seen as a lowering")
-	}
-	deadline := SendDeadline(d, d, true, true)
-	if deadline != d-900 {
-		t.Fatalf("deadline %v, want D - 900", d-deadline)
-	}
-	if _, ok := at(d-905, deadline); ok {
-		t.Error("a lowering at D - 905 was sent: its message could land inside the window")
-	}
-	valid, ok := at(d-1000, deadline)
-	if !ok || valid > d-905 {
-		t.Errorf("a lowering at D - 1000: sent %v, expires D - %v", ok, d-valid)
-	}
-	if _, ok := at(d-961, deadline); !ok {
-		t.Error("a lowering at D - 961 was held")
-	}
-	if _, ok := at(d-960, deadline); ok {
-		t.Error("a lowering at D - 960 was sent")
-	}
-	// A raise is bound by the close only.
-	if raise := LowersBid(gram(t, "710000"), gram(t, "36"), gram(t, "700000"), gram(t, "35")); raise {
-		t.Error("a raised loan and fee read as a lowering")
-	}
-	if _, ok := at(d-600, SendDeadline(d, d, true, false)); !ok {
-		t.Error("a raise at D - 600 was held")
-	}
-	// Without the limits nothing changes.
-	if SendDeadline(d, d, false, true) != d {
-		t.Error("the deadline moved without the limits")
-	}
-
-	// A close at its base value, D - 14,400, not extended: a lowering at D - 7,200 is held, as everything is.
-	base := d - 14400
-	if _, ok := at(d-7200, SendDeadline(base, d, true, true)); ok {
-		t.Error("a lowering at D - 7,200 after the base close was sent")
-	}
-	if SendDeadline(base, d, true, true) != base {
-		t.Error("the base close was moved")
-	}
-
-	// A lower fee at the same loan is a lowering; a higher loan at a rate that rounds equal but is exactly
-	// lower is one too: standing 700,000.000000001 GRAM at 50 per million, new 700,001 GRAM.
-	if !LowersBid(gram(t, "700000"), gram(t, "34"), gram(t, "700000"), gram(t, "35")) {
-		t.Error("a lower fee at the same loan is not a lowering")
-	}
-	standingLoan := num(t, "700000000000001")
-	standingFee := SeatFeeFor(bi(50000), standingLoan)
-	newLoan := gram(t, "700001")
-	newFee := SeatFeeFor(bi(50000), newLoan)
-	if RateOf(newFee, newLoan).Cmp(RateOf(standingFee, standingLoan)) != 0 {
-		t.Fatal("the two rates were meant to round equal")
-	}
-	if !LowersBid(newLoan, newFee, standingLoan, standingFee) {
-		t.Error("a raised loan at an exactly lower rate was not held")
-	}
-	// An equal bid and one with nothing before it do not lower.
-	if LowersBid(newLoan, newFee, newLoan, newFee) || LowersBid(newLoan, newFee, nil, nil) {
-		t.Error("an equal bid, or the first bid, read as a lowering")
-	}
-	// A last send from another mode has a loan but no fee to compare: only the loan counts.
-	if LowersBid(newLoan, newFee, standingLoan, nil) {
-		t.Error("a raised loan against a send without a fee read as a lowering")
 	}
 }

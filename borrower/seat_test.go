@@ -938,7 +938,7 @@ func TestStandingSeatCheck(t *testing.T) {
 		}
 	}
 
-	// With respond on, the target is max(F at r_bid, the standing SeatFee), capped at F_cap.
+	// With respond on, the target is max(F at r_bid, the standing SeatFee), and never below the standing one.
 	terms := SeatTerms{FMin: gram(t, "50"), FBid: gram(t, "55"), FCap: gram(t, "60")}
 	on := Answering{Respond: true, MaxResponses: 10}
 	target := func(standingFee string) *big.Int {
@@ -955,28 +955,29 @@ func TestStandingSeatCheck(t *testing.T) {
 	if got := target("52"); got.Cmp(gram(t, "55")) != 0 {
 		t.Errorf("standing below the bid: target %v, want 55", got)
 	}
-	// A standing bid above a lowered F_cap is re-sent at F_cap.
-	if got := target("90"); got.Cmp(gram(t, "60")) != 0 {
-		t.Errorf("standing above F_cap: target %v, want F_cap 60", got)
+	// A standing bid above a lowered F_cap keeps its fee: the treasury refuses a lower rate.
+	if got := target("90"); got.Cmp(gram(t, "90")) != 0 {
+		t.Errorf("standing above F_cap: target %v, want the standing 90", got)
 	}
 
-	// settleSeat: standing at no lower fee than the send, or the same with its collateral.
-	rec := sendRecord{round: 1, attempts: 1, minPayment: gram(t, "55"), collateral: gram(t, "900")}
+	// landed: standing at no lower fee than the send, or the same with its collateral.
+	rec := sendRecord{round: 1, attempts: 1, minPayment: gram(t, "55"), collateral: gram(t, "900"), loan: loan,
+		maxStake: bi(0)}
 	view := func(fee, stake string) *Request {
 		r := LoadRequest(seatRequestCell(gram(t, fee), loan, pool))
 		r.StakeAmount = gram(t, stake)
 		return &r
 	}
-	if rec.settleSeat(1, view("54", "9000"), loan, 100, bi(0)) {
+	if rec.landed(1, view("54", "9000"), 100, false) {
 		t.Error("a lower fee settled the send")
 	}
-	if rec.settleSeat(1, view("55", "800"), loan, 100, bi(0)) {
+	if rec.landed(1, view("55", "800"), 100, false) {
 		t.Error("the old collateral settled a top-up")
 	}
-	if !rec.settleSeat(1, view("55", "900"), loan, 100, bi(0)) || !rec.settleSeat(1, view("56", "1"), loan, 100, bi(0)) {
+	if !rec.landed(1, view("55", "900"), 100, false) || !rec.landed(1, view("56", "1"), 100, false) {
 		t.Error("a standing request at the send's fee, or above, did not settle it")
 	}
-	if rec.settleSeat(2, view("55", "900"), loan, 100, bi(0)) {
+	if rec.landed(2, view("55", "900"), 100, false) {
 		t.Error("another round settled the send")
 	}
 }
@@ -1126,80 +1127,32 @@ func seatRequestFull(fee, loan, pool, stake, maxStake *big.Int) *cell.Cell {
 		MustStoreRef(newEmptyCell()).EndCell()
 }
 
-// The standing request is measured on its own loan, cap, pool floor and fee, with the collateral posted, and
-// absolute fees are compared. Both cases must send nothing.
-func TestLoweringIsMeasuredOnTheStandingRequest(t *testing.T) {
-	pool := func(loan string) *big.Int { return PoolFloorFor(bi(585938), gram(t, loan)) }
-	// A bigger standing loan, a cap, and a new config that raises the stake.
-	st := LoadRequest(seatRequestFull(gram(t, "100"), gram(t, "2000000"), pool("2000000"), gram(t, "10000"), gram(t, "2500000")))
+// A rate cannot be lowered while a request stands, so a lower one is no way around max_seat_fee: on the treasury
+// before the loan size limits these bids are refused for what their top-up could pay.
+func TestALowerRateIsNoWayAroundTheConsent(t *testing.T) {
+	// More own stake than max_seat_fee covers.
 	in := testSeatInputs(t)
-	in.Stake, in.MaxSeatFee, in.Posted, in.Standing = gram(t, "8000"), gram(t, "130"), st.StakeAmount, &st
+	in.Stake, in.MaxSeatFee, in.Posted = gram(t, "8000"), gram(t, "130"), gram(t, "10000")
 	in.Cfg.Min, in.Cfg.Rate, in.Cfg.MaxRate = false, bi(80000), bi(100000)
 	terms, why := PlanSeatTerms(in)
 	if why != "" {
 		t.Fatal(why)
 	}
-	if b := SizeSeatBid(in, terms, terms.FBid); !b.OK || b.Consent == "" || b.Lowering != "" {
-		t.Errorf("example 1: consent %q lowering %q, want a refusal", b.Consent, b.Lowering)
+	if b := SizeSeatBid(in, terms, terms.FBid); !b.OK || b.Consent == "" {
+		t.Errorf("example 1: consent %q, want a refusal", b.Consent)
 	}
-	// A standing cap that bounds its top-up, a new config with no cap.
-	st = LoadRequest(seatRequestFull(gram(t, "100"), gram(t, "1000000"), pool("1000000"), gram(t, "5788"), gram(t, "2500000")))
-	in = testSeatInputs(t)
-	in.MaxSeatFee, in.Posted, in.Standing = gram(t, "50"), st.StakeAmount, &st
-	in.Cfg.MaxRate = bi(60000)
-	terms, why = PlanSeatTerms(in)
-	if why != "" {
-		t.Fatal(why)
-	}
-	if b := SizeSeatBid(in, terms, gram(t, "60")); !b.OK || b.Consent == "" || b.Lowering != "" {
-		t.Errorf("example 2: consent %q lowering %q, want a refusal", b.Consent, b.Lowering)
-	}
-}
-
-// A bid answered up to 100 per million, then max_seat_rate lowered to 60 with s = H = 0 and max_seat_fee
-// unset: the re-send at 60 goes out, because it lowers what the standing request can pay.
-func TestLoweredMaxSeatRateLowersTheStandingBid(t *testing.T) {
-	loan := gram(t, "1000000")
-	in := testSeatInputs(t)
-	in.Stake = gram(t, "1000")
-	in.Cfg.MaxRate = bi(100000)
-	in.MaxSeatFee = gram(t, "300")
-	terms, _ := PlanSeatTerms(in)
-	high := SizeSeatBid(in, terms, gram(t, "100"))
-	if !high.OK || high.Consent != "" {
-		t.Fatalf("the answered bid: %+v", high)
-	}
-	pool := num(t, "585938000000")
-	standing := LoadRequest(seatRequestCell(gram(t, "100"), loan, pool))
-	standing.StakeAmount = new(big.Int).Add(high.Collateral, in.Slack)
-
-	now := testSeatInputs(t) // stake 0, max_seat_fee unset
-	now.Cfg.MaxRate = bi(60000)
-	now.Posted = standing.StakeAmount
-	now.Standing = &standing
-	nowTerms, why := PlanSeatTerms(now)
-	if why != "" {
-		t.Fatal(why)
-	}
-	target, ans := considerSeatAnswer(&Participation{}, bi(500), &standing, Answering{Respond: true, MaxResponses: 10},
-		&roundState{}, loan, nowTerms, bi(1000), "r")
-	if ans != nil || target.Cmp(gram(t, "60")) != 0 {
-		t.Fatalf("target %v answer %v, want 60 and none", target, ans)
-	}
-	b := SizeSeatBid(now, nowTerms, target)
-	if !b.OK || b.Consent != "" || b.Lowering == "" {
-		t.Errorf("the re-send at 60: consent %q lowering %q", b.Consent, b.Lowering)
-	}
-	// Without the standing request in view the same bid is refused: it is the lowering that allows it.
-	now.Standing = nil
-	if b := SizeSeatBid(now, nowTerms, target); b.Consent == "" {
-		t.Error("the posted collateral did not trip the consent without a standing request")
-	}
-	// A bid that does not lower the fee is not let through.
-	same := LoadRequest(seatRequestCell(gram(t, "60"), loan, pool))
-	now.Standing = &same
-	if b := SizeSeatBid(now, nowTerms, target); b.Consent == "" {
-		t.Error("a bid that does not lower the fee was let through")
+	// Collateral already posted that buys more than max_seat_fee covers, at any fee and with it unset.
+	for _, maxSeatFee := range []string{"0", "50"} {
+		in = testSeatInputs(t)
+		in.MaxSeatFee, in.Posted = gram(t, maxSeatFee), gram(t, "5788")
+		in.Cfg.MaxRate = bi(60000)
+		terms, why = PlanSeatTerms(in)
+		if why != "" {
+			t.Fatal(why)
+		}
+		if b := SizeSeatBid(in, terms, gram(t, "60")); !b.OK || b.Consent == "" {
+			t.Errorf("example 2, max_seat_fee %v: consent %q, want a refusal", maxSeatFee, b.Consent)
+		}
 	}
 }
 

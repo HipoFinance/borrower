@@ -2,6 +2,41 @@
 
 Newest first. What changed, why, and what was declined or left open.
 
+## v3.3.0 (2026-12-28): Rates only go up
+
+The treasury's next release (contract `d4d3478`) refuses a change that lowers the rate of a standing request, and
+one that raises it by less than 1 GRAM per 1,000,000 lent in the last 15 minutes before the close. In return a change
+costs about 0.02 GRAM instead of the whole request fee of about 0.73 GRAM, plus the time it adds to the
+auction. This version checks every change against these rules before it sends. The spec is `specs/firm-rates.md`.
+
+- **Update before the treasury's next release.** v3.2.0 and earlier can send changes that are refused from then
+  on, and after three of them they stop for the round. This version works with the treasury before and after
+  the release. No getter tells the two apart, so it keeps to the new rules from the start.
+- **A lowered `seat_rate` or `max_seat_rate` counts from the next round.** A standing request keeps its rate and
+  the log says so. v3.2.0 re-sent it at the lower rate, also past `max_seat_fee`. That exception is gone.
+- **A changed `loan`, `max_stake` or `stake`, and a resend after the pool floor fell,** keep the rate of the
+  request, rounded up, and go out only while they can land before the last 15 minutes before the close: signed
+  until 950 s before it, expired by 930 s before it.
+- **A change that cannot be sent no longer stops the answers.** Whatever the reason (the time, the ceiling, the
+  wallet's balance, a limit of the treasury), an outbid is answered on the standing request's own loan and
+  `max_stake`, with only the collateral the treasury needs beyond what it holds.
+- **An answer in the last 15 minutes raises by at least 1 per million,** also with a smaller `answer_step`, and is not
+  sent when `max_seat_rate` leaves less room.
+- **One send at a time.** While a request is on its way, only the same loan and seat fee may be sent again. The
+  wait ends when it shows, 30 s after its message expired by the time of the block that was read, or sooner when
+  the wallet's seqno shows that it was never accepted. A send counts as landed by the terms it carried, no longer
+  by the configured ones, so answers that go out beside a waiting change are not taken for refused.
+- **Passes:** while answering, every 15 s from 20 minutes before the close, with one at 965 s, and one 8 s after the
+  expiry of a send that has not shown. After a failed pass the same times hold, once the
+  round's close has been read.
+- **Config:** no new keys. The README and the `borrower.yaml` comments for `seat_rate`, `max_seat_rate`,
+  `answer_step` and `respond` are updated.
+- **Declined:** switching on the rules by the treasury's code hash, which would need an update for each later
+  release, and attaching less than the whole request fee to a change, which today's treasury would take from the
+  collateral.
+- **Left open:** an answer signed about 245 s before `participate_since`, lost while the rival bids again, can still
+  cost the round. A treasury before the seat fee auction is bid on exactly as before.
+
 ## v3.2.0 (2026-12-22): The treasury's recovery release
 
 The treasury's recovery release (contract `d99b494`) keeps `get_treasury_state` at 39 values but changes

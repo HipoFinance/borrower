@@ -62,7 +62,7 @@ both on every pass and checks every bid before it sends. With 39 values from `ge
   its seat fee, which `max_seat_rate` bounds. `max_seat_fee` is not checked against it.
 - Does not send a request that lowers the loan or the seat fee per GRAM in the 15 minutes before
   `participate_since`, where the treasury refuses it. This matters only when you edit `loan`,
-  `seat_rate` or `max_seat_rate` in that time.
+  `seat_rate` or `max_seat_rate` in that time. v3.3.0 is stricter, see *Update to v3.3.0*.
 
 Against today's treasury (35 values) it sends what v3.0.0 sends. Once it has read 39 values it treats
 a shorter reply as a failed read, as it does for the seat fee auction. After a rollback of the treasury,
@@ -80,6 +80,40 @@ lands. Set `max_pool_floor_rate` (to 1250, say): both versions default to 586, a
 617 per 1,000,000 at the release, so they stop bidding then. And neither reads the maximum stake the
 governor may store at index 30: with a maximum of 3,000,000 GRAM, keep `loan` plus `stake` at most
 2,995,000, or the treasury refuses the request, up to three times a round.
+
+#### Update to v3.3.0
+
+**Update before the treasury's next release.** That release sets three rules for a change to a request that
+already stands in the round:
+
+- The seat fee per GRAM lent can never go down.
+- In the last 15 minutes before the close, any change must raise it by at least 1 GRAM per 1,000,000 lent. A
+  bid in those minutes moves the close to 15 minutes later, so once they have started they last until bidding
+  ends, which can be hours.
+- A change costs about 0.02 GRAM instead of the whole request fee of about 0.73 GRAM. One that moves the
+  close also pays for the time it adds, and never more than the whole request fee in total.
+
+The treasury refuses a change that breaks one of the first two rules. The coins come back, less gas, and the
+old request stays. v3.2.0 and earlier can send such changes, and after three refused ones they send nothing
+more in that round. v3.3.0 checks every change against the rules before it sends:
+
+- If you lower `seat_rate` or `max_seat_rate` while a request of yours stands, the request keeps its rate for
+  that round. The new setting counts from the next round, and the log says so.
+- If you change `loan`, `max_stake`, `stake` or `topup_headroom`, the request keeps at least the rate it has.
+  The change goes out only if it can land before the last 15 minutes, so the last moment to send it is about 16
+  minutes before the close. After that it waits for the next round. A lower `loan` also has to land before the
+  last 15 minutes before `participate_since`, even when the rate goes up.
+- While a change waits, whether for the time, the wallet's balance or a limit of the treasury, the
+  request that stands is still defended. With `respond: yes` an outbid is answered with that request's own
+  `loan` and `max_stake`.
+- An answer in the last 15 minutes goes up by at least 1 GRAM per 1,000,000 lent. If `max_seat_rate` leaves no
+  room for that, no answer is sent.
+- While a request of yours is on its way and the treasury does not show it yet, only the same request may be
+  sent again. A different one waits until it shows, or until its message has expired.
+
+You can update now. No getter says whether the new rules are in force, so v3.3.0 always keeps to them. Until the
+release it is a little stricter than the treasury asks: it does not lower a rate, or change a loan in the
+last 15 minutes, although the treasury still takes both. A change still costs the whole request fee until then.
 
 #### What you bid
 
@@ -161,11 +195,16 @@ rates, about 617 per 1,000,000 at the release. It can then move after each settl
 10% down, also while bids are open. A request keeps the `min_payment` it was placed with. When the floor
 rises, the borrower leaves a standing request as it is; when it falls by enough that the request's `min_payment`
 drops by at least one request fee, the borrower sends the request again at the lower floor, since the pool is
-paid on the stored value. The borrower bids at least the minimum, and it refuses to send while
+paid on the stored value. That is a change like any other, so it goes out only while it can land before the last 15
+minutes before the close. The borrower bids at least the minimum, and it refuses to send while
 the pool floor rate is above `max_pool_floor_rate` (see *The seat fee auction*).
 
-Requests are public the moment they land. Replacing a request costs another request fee and keeps
-your collateral: the borrower sends only the fee and whatever the posted collateral falls short of.
+Requests are public the moment they land. Replacing a request keeps your collateral: the borrower sends only
+the request fee and whatever the posted collateral falls short of. Until the treasury's next release a
+replacement costs the whole request fee, about 0.73 GRAM. From that release it costs about 0.02 GRAM, plus a
+share of the request fee for the time it adds when it moves the close: the whole fee at most, for a full 15
+minutes. The borrower attaches the whole fee either way. What the treasury does not charge stays as collateral
+and comes back with it.
 After every send it checks, two minutes later, that the request is actually standing, and sends again
 if the treasury refused it -- at most three times a round.
 
@@ -202,8 +241,8 @@ By default the borrower still sends its configured bid once and checks it stands
 close. To compete, set `respond: yes` and `max_min_payment`, the most you are willing to promise (at
 the upgraded treasury, `max_seat_rate`, and see *The seat fee auction* for how its answers step):
 
-- Every 60 seconds (every 15 seconds in the last 15 minutes before E, and after E until D, because a
-  last-second request may have moved E) it reads the round. When another
+- Every 60 seconds (every 15 seconds in the last 15 minutes before E, or the last 20 minutes in the seat fee
+  auction, and after E until D, because a last-second request may have moved E) it reads the round. When another
   request ranks above yours, it replaces yours with one at the smallest `min_payment` that ranks above
   the highest such request your ceiling can beat. A request priced beyond the ceiling is not chased.
 - It answers at most `max_responses` times a round (10 by default), counted when an answer is sent. The
@@ -213,14 +252,16 @@ the upgraded treasury, `max_seat_rate`, and see *The seat fee auction* for how i
 - It never lowers `min_payment` within a round. The loan, `max_stake` and stake message do not change.
 - Requests from the wallets listed under `ignore` are never answered, so two instances of one operator
   cannot bid each other up. List the operator's other borrower wallets there.
-- Each answer costs another request fee (about 0.725 GRAM at the time of writing).
+- Each answer costs another request fee (about 0.73 GRAM at the time of writing). From the treasury's next
+  release it costs about 0.02 GRAM, and a share of the request fee when it moves the close.
 
 `max_min_payment` caps the `min_payment` the borrower sends, not what you pay: when the treasury adds
 leftover to your loan, it scales what is owed by `(loan + added) / loan` (see *Pricing a bid*).
 
 Set `max_min_payment` no higher than the price you would pay in any round. A rival can push you up to
 it with a request the pool will never lend (a loan larger than the pool is refused when the treasury
-decides), and that costs the rival one request fee.
+decides), and that costs the rival one request fee, or less for a changed request from the treasury's next
+release on.
 
 #### The seat fee before the auction
 
@@ -243,9 +284,11 @@ loads. A rate of 3,906.25 or more is refused too, because the treasury refuses i
 
 - **`seat_rate`**: `min` (the default) bids the treasury's minimum rate. A number bids that rate. If
   the treasury raises its minimum above a fixed rate, the borrower bids the minimum while it is within
-  `max_seat_rate`, and logs that it did.
+  `max_seat_rate`, and logs that it did. A lowered `seat_rate` counts from the next round: a request that
+  already stands keeps its rate.
 - **`max_seat_rate`**: the most seat fee per 1,000,000 GRAM lent. There is no default: until it is set,
-  nothing is sent, even when the treasury's minimum is 0. A bid or an answer is never above it.
+  nothing is sent, even when the treasury's minimum is 0. A new bid or an answer is never above it. A request
+  that already stands above a lowered `max_seat_rate` stays, and no change to it is sent in that round.
 - **`max_pool_floor_rate`**: the most pool floor per 1,000,000 GRAM lent. It defaults to 1,250. While
   the treasury's rate is above it, nothing is sent and the log names the rate and this setting. Before
   v3.2.0 the default was 586, which the recovery release's floor of about 617 is already above.
@@ -268,10 +311,14 @@ the round doubles the step, so two borrowers cannot use up their ten answers on 
 one willing to pay more ends on top. The count survives a restart: it is rebuilt from the
 `request_loan_v2` messages in the wallet's transactions.
 
+In the last 15 minutes before the close an answer goes up by at least 1 GRAM per 1,000,000 lent over your own
+standing rate, also when `answer_step` is smaller, because the treasury refuses less from its next release on. If
+`max_seat_rate` leaves less room than that, no answer is sent.
+
 A rival can push your answers up by the doubling step and then withdraw its own bid. Your answer never
 lowers, so you may end up paying the higher fee. `max_seat_rate` is the bound: set it to what you would
-pay in any round. A lowered `max_seat_rate` re-sends the standing request at the new cap before the
-close, even if `max_seat_fee` is unset, because that only reduces what the request can pay.
+pay in any round, before the round starts. Lowering it later does not lower a request that already stands: it only
+stops further answers, and counts in full from the next round.
 
 The round messages (`participate_in_election`, `vset_changed`, `finish_participation`) read only the
 list of rounds from the treasury, so nothing in the new values can stop them.
@@ -355,7 +402,8 @@ ceiling of that day. The borrower sends the ceiling and does not re-send a stand
 The treasury refuses a `max_stake` below `loan` + collateral, where the collateral includes whatever
 part of the request fee it does not charge, so the borrower checks the cap against `loan` +
 collateral + the request fee before it sends, and says so instead. A changed `max_stake` counts as a
-changed bid and is re-sent.
+changed bid and is re-sent, at the rate the request has, while it can land before the last 15 minutes before
+the close.
 
 `max_stake` is a **required** field of `request_loan` since the treasury's stake-cap release (code
 `54d84afc…`, deployed on 26 September 2026). **Borrower v2.0.0 and earlier cannot bid since then**:
